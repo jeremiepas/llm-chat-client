@@ -1,0 +1,82 @@
+# Actions are pinned to full commit SHAs and the token is read-only.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # The reference build: the pinned compiler of devenv.nix, the same commands as on a laptop.
+  verify:
+    name: verify (devenv)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cachix/install-nix-action@bb0495a1086c46893eee56f32fd192dfe4a15bb9 # v32.0.0
+
+      - uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
+        with:
+          name: devenv
+
+      - name: Install devenv (nixpkgs revision of devenv.lock)
+        run: |
+          rev=$(jq -r '.nodes.nixpkgs.locked.rev' devenv.lock)
+          nix profile add "github:NixOS/nixpkgs/${rev}#devenv" \
+            || nix profile add "github:cachix/devenv-nixpkgs/${rev}#devenv"
+
+      - name: Restore the cabal store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.local/state/cabal/store
+            ~/.local/state/cabal/packages
+            ~/.cache/cabal/packages
+            ~/.cabal/store
+            ~/.cabal/packages
+          key: cabal-${{ runner.os }}-devenv-${{ hashFiles('*.cabal', 'cabal.project', 'devenv.lock') }}
+          restore-keys: |
+            cabal-${{ runner.os }}-devenv-
+
+      - name: Update the package index
+        run: devenv shell -- cabal update
+
+      - name: Build, test, cabal check, docs, build from the source tarball
+        run: devenv shell -- lib-ci
+
+  # The other compilers of `tested-with`. GHC 9.10 is the one of the devenv job.
+  compat:
+    name: GHC ${{ matrix.ghc }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ghc: ['9.8', '9.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: haskell-actions/setup@0f8e8c99d88aeb3fbfd523f1ef2c6f762d10d64d # v2
+        id: setup
+        with:
+          ghc-version: ${{ matrix.ghc }}
+          cabal-version: latest
+
+      - name: Restore the cabal store
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.setup.outputs.cabal-store }}
+          key: cabal-${{ runner.os }}-ghc${{ matrix.ghc }}-${{ hashFiles('*.cabal', 'cabal.project') }}
+          restore-keys: |
+            cabal-${{ runner.os }}-ghc${{ matrix.ghc }}-
+
+      - run: cabal update
+      - run: cabal build all --enable-tests
+      - run: cabal test all --enable-tests --test-show-details=direct
