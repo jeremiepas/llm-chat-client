@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/jeremiepas/llm-chat-client/actions/workflows/ci.yml/badge.svg)](https://github.com/jeremiepas/llm-chat-client/actions/workflows/ci.yml)
 [![Hackage](https://img.shields.io/hackage/v/llm-chat-client.svg)](https://hackage.haskell.org/package/llm-chat-client)
+[![hackage.avionix](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fjeremiepas%2Fllm-chat-client%2Fbadges%2Fhackage-avionix.json)](https://hackage.avionix.space/package/llm-chat-client)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 A client for OpenAI-compatible chat completion and embedding endpoints.
