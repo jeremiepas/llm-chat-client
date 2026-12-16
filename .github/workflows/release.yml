@@ -107,7 +107,7 @@ jobs:
           devenv shell -- cabal --config-file="${config}" upload --token="${HACKAGE_TOKEN}" --documentation "${docs}"
 
       # The status of the badge hackage.avionix in the README (a shields.io endpoint read from the
-      # latest GitHub release): this version is a candidate on hackage.avionix.space.
+      # branch `badges`): this version is a candidate on hackage.avionix.space.
       - name: Badge hackage.avionix (candidate)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -116,7 +116,18 @@ jobs:
         run: |
           if [ -z "${HACKAGE_TOKEN}" ]; then exit 0; fi
           jq -n --arg v "${VERSION}" '{schemaVersion: 1, label: "hackage.avionix", message: ($v + " candidate"), color: "orange"}' > hackage-avionix.json
-          gh release upload "${GITHUB_REF_NAME}" hackage-avionix.json --clobber
+          dir="${RUNNER_TEMP}/badges"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "${remote}" badges >/dev/null; then
+            git clone -q --depth 1 --branch badges "${remote}" "${dir}"
+          else
+            git init -q -b badges "${dir}"
+            git -C "${dir}" remote add origin "${remote}"
+          fi
+          mv hackage-avionix.json "${dir}/"
+          git -C "${dir}" add hackage-avionix.json
+          git -C "${dir}" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com'             commit -q -m "badge: hackage.avionix ${VERSION}" || exit 0
+          git -C "${dir}" push -q origin badges
 
   publish:
     name: Publish on Hackage
@@ -174,4 +185,15 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           jq -n --arg v "${VERSION}" '{schemaVersion: 1, label: "hackage.avionix", message: $v, color: "blue"}' > hackage-avionix.json
-          gh release upload "v${VERSION}" hackage-avionix.json --clobber
+          dir="${RUNNER_TEMP}/badges"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "${remote}" badges >/dev/null; then
+            git clone -q --depth 1 --branch badges "${remote}" "${dir}"
+          else
+            git init -q -b badges "${dir}"
+            git -C "${dir}" remote add origin "${remote}"
+          fi
+          mv hackage-avionix.json "${dir}/"
+          git -C "${dir}" add hackage-avionix.json
+          git -C "${dir}" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com'             commit -q -m "badge: hackage.avionix ${VERSION}" || exit 0
+          git -C "${dir}" push -q origin badges
