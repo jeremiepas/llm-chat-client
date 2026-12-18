@@ -46,6 +46,9 @@ jobs:
           restore-keys: |
             cabal-${{ runner.os }}-devenv-
 
+      - name: Use the CI cabal configuration (Hackage direct, hackage.avionix.space)
+        run: echo "CABAL_CONFIG=${GITHUB_WORKSPACE}/.github/cabal.config" >> "${GITHUB_ENV}"
+
       - name: Update the package index
         run: devenv shell -- cabal update
 
@@ -68,6 +71,8 @@ jobs:
         with:
           ghc-version: ${{ matrix.ghc }}
           cabal-version: latest
+          # The index is fetched later, with .github/cabal.config (no Hackage mirror).
+          cabal-update: false
 
       - name: Restore the cabal store
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -76,6 +81,9 @@ jobs:
           key: cabal-${{ runner.os }}-ghc${{ matrix.ghc }}-${{ hashFiles('*.cabal', 'cabal.project') }}
           restore-keys: |
             cabal-${{ runner.os }}-ghc${{ matrix.ghc }}-
+
+      - name: Use the CI cabal configuration (Hackage direct, hackage.avionix.space)
+        run: echo "CABAL_CONFIG=${GITHUB_WORKSPACE}/.github/cabal.config" >> "${GITHUB_ENV}"
 
       - run: cabal update
       - run: cabal build all --enable-tests
