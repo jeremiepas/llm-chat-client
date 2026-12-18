@@ -74,6 +74,9 @@ jobs:
           nix profile add "github:NixOS/nixpkgs/${rev}#devenv" \
             || nix profile add "github:cachix/devenv-nixpkgs/${rev}#devenv"
 
+      - name: Use the CI cabal configuration (Hackage direct, hackage.avionix.space)
+        run: echo "CABAL_CONFIG=${GITHUB_WORKSPACE}/.github/cabal.config" >> "${GITHUB_ENV}"
+
       - name: Update the package index
         run: devenv shell -- cabal update
 
