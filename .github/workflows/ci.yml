@@ -71,6 +71,8 @@ jobs:
         with:
           ghc-version: ${{ matrix.ghc }}
           cabal-version: latest
+          # The index is fetched later, with .github/cabal.config (no Hackage mirror).
+          cabal-update: false
 
       - name: Restore the cabal store
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
