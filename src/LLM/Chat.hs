@@ -397,6 +397,7 @@ classifyRejection status message
       , "context size"
       , "context length"
       , "maximum context"
+      , "too large to process"
       ]
     downWords =
       [ "connection error"
