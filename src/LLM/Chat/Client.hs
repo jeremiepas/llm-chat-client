@@ -36,6 +36,7 @@ module LLM.Chat.Client
     -- * Voice calls
   , decide
   , synthesizeSpeech
+  , transcribe
   , SpeechStream
   , withSpeechStream
   , speechStreamFormat
@@ -67,6 +68,12 @@ import LLM.Chat.Speech
   , sampleFormatFromContentType
   , speechRequestBody
   , stripWavHeader
+  )
+import LLM.Chat.Transcription
+  ( TranscriptionReply
+  , TranscriptionRequest (..)
+  , parseTranscriptionReply
+  , transcriptionParts
   )
 import LLM.Chat.Embedding
   ( EmbeddingReply
@@ -168,6 +175,15 @@ synthesizeSpeech client request = do
     (format, samples) <-
       either (Left . CallBadAnswer) Right (speechFormatOf (lookup "content-type" (answerHeaders answer)) (LBS.toStrict (answerBody answer)))
     pure (SpeechAudio format samples)
+
+-- | Send audio as a @multipart\/form-data@ body and read the text heard. A failure is a
+-- 'CallFailure'; a success that cannot be read is 'CallBadAnswer'.
+transcribe :: Client -> TranscriptionRequest -> IO (Either CallFailure TranscriptionReply)
+transcribe client request = do
+  result <- callText client transcriptionsUrl "POST" (FormBody (transcriptionParts request))
+  pure $ do
+    answer <- result
+    either (Left . CallBadAnswer) Right (parseTranscriptionReply (transcribeResponseFormat request) (answerBody answer))
 
 -- | A speech answer being read: its format, known before the first read, and the rest of the body.
 -- It is valid only inside 'withSpeechStream'.

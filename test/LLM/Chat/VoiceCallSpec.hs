@@ -12,6 +12,8 @@ import LLM.Chat (Rejection (..))
 import LLM.Chat.Client
 import LLM.Chat.Decision
 import LLM.Chat.Speech
+import LLM.Chat.Transcription
+import Network.Socket qualified as N
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
 import LLM.Chat.FakeHttp
@@ -23,6 +25,7 @@ spec = do
   decideCalls
   speechCalls
   speechStreams
+  transcribeCalls
 
 fakeHttp :: Spec
 fakeHttp = describe "FakeHttp" $ do
@@ -173,3 +176,41 @@ speechStreams = describe "streamSpeech" $ do
       client <- newClient endpoint
       timeout 5000000 (withSpeechStream client request (\_ -> throwIO (ErrorCall "boom") :: IO ()))
         `shouldThrow` errorCall "boom"
+
+transcribeCalls :: Spec
+transcribeCalls = describe "transcribe" $ do
+  let request = (defaultTranscriptionRequest "audio" (BS.pack [1, 2, 3])) {transcribeLanguage = Just "fr"}
+  it "The multipart body carries the fields" $
+    withFakeHttp (jsonReply "{\"text\":\"Bonjour\"}") $ \endpoint received -> do
+      client <- newClient endpoint
+      result <- transcribe client request
+      sent <- received
+      receivedPath sent `shouldBe` "/v1/audio/transcriptions"
+      lookup "content-type" (receivedHeaders sent) `shouldSatisfy` maybe False (BS.isPrefixOf "multipart/form-data")
+      let body = receivedBody sent
+          has needle = BS.isInfixOf needle body
+      has "name=\"model\"\r\n\r\naudio" `shouldBe` True
+      has "name=\"language\"\r\n\r\nfr" `shouldBe` True
+      has "name=\"response_format\"\r\n\r\njson" `shouldBe` True
+      has "name=\"file\"; filename=\"a.wav\"" `shouldBe` True
+      has "Content-Type: audio/wav\r\n\r\n\1\2\3\r\n" `shouldBe` True
+      fmap transcribedText result `shouldBe` Right "Bonjour"
+
+  it "Nothing listening is an endpoint failure" $ do
+    sock <- N.socket N.AF_INET N.Stream N.defaultProtocol
+    N.bind sock (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1)))
+    port <- N.socketPort sock
+    N.close sock
+    client <- newClient (defaultEndpoint ("http://127.0.0.1:" <> T.pack (show port)))
+    result <- transcribe client request
+    case result of
+      Left (CallEndpoint (EndpointDown _)) -> pure ()
+      other -> expectationFailure (show (fmap (const ()) other))
+
+  it "a 400 about the response format is a CallRefused 400 with the message" $
+    withFakeHttp (failing 400 "Only 'json' response_format is supported") $ \endpoint _ -> do
+      client <- newClient endpoint
+      result <- transcribe client request {transcribeResponseFormat = Just "text"}
+      case result of
+        Left (CallRefused 400 _ message) -> message `shouldSatisfy` T.isInfixOf "Only 'json' response_format is supported"
+        other -> expectationFailure (show (fmap (const ()) other))

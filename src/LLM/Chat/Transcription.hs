@@ -20,7 +20,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
 import LLM.Chat.Tokens (Usage (..))
-import Network.HTTP.Client.MultipartFormData (Part, partBS, partFileRequestBody)
+import Network.HTTP.Client.MultipartFormData (Part, PartM (..), partBS, partFileRequestBody)
 import Network.HTTP.Client (RequestBody (..))
 
 -- | A transcription request.
@@ -54,7 +54,10 @@ transcriptionParts :: TranscriptionRequest -> [Part]
 transcriptionParts request =
   [partBS "model" (encodeUtf8 (transcribeModel request))]
     <> [partBS name (encodeUtf8 value) | (name, Just value) <- optional]
-    <> [partFileRequestBody "file" (T.unpack (transcribeFileName request)) (RequestBodyBS (transcribeAudio request))]
+    <> [ (partFileRequestBody "file" (T.unpack (transcribeFileName request)) (RequestBodyBS (transcribeAudio request)))
+          { partContentType = Just (encodeUtf8 (transcribeMediaType request))
+          }
+       ]
   where
     optional =
       [ ("language", transcribeLanguage request)
