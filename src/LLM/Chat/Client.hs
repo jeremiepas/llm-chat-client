@@ -33,6 +33,8 @@ module LLM.Chat.Client
     -- * Parsed requests
   , chatCompletion
   , createEmbeddings
+    -- * Voice calls
+  , decide
     -- * Redaction
   , redact
   , endpointSecrets
@@ -45,6 +47,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import LLM.Chat (ModelRequest, Reply, errorMessage, parseReply, scrubAddresses)
 import LLM.Chat qualified as Chat
+import LLM.Chat.Decision (DecisionReply, DecisionRequest, decisionRequestBody, parseDecisionReply)
 import LLM.Chat.Embedding
   ( EmbeddingReply
   , EmbeddingRequest (..)
@@ -122,6 +125,17 @@ createEmbeddings client request = do
   pure $ case result of
     Left failure -> Left (failureText failure)
     Right answer -> readEmbeddingAnswer (length (embeddingInput request)) answer
+
+-- | Ask a llama.cpp server several typed questions about a state in one call. A failure is a
+-- 'CallFailure': an input too large for the batch is 'CallPromptTooLarge', and a success that is
+-- not a readable reply is 'CallBadAnswer'.
+decide :: Client -> DecisionRequest -> IO (Either CallFailure DecisionReply)
+decide client request = do
+  result <- callText client systemoneUrl "POST" (JsonBody (decisionRequestBody request))
+  pure $ do
+    answer <- result
+    value <- either (\reason -> Left (CallBadAnswer ("the response is not valid JSON: " <> T.pack reason))) Right (eitherDecode (answerBody answer))
+    either (Left . CallBadAnswer) Right (parseDecisionReply request value)
 
 readChatAnswer :: HttpAnswer -> Either Text Reply
 readChatAnswer answer
