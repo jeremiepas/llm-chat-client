@@ -170,6 +170,10 @@ failureOf secrets e
   | Just (WS.UnicodeException _) <- fromException e = RealtimeBadFrame "invalid UTF-8 in a frame"
   | Just (WS.RequestRejected _ response) <- fromException e =
       RealtimeRefused (WS.responseCode response) "the server refused the WebSocket upgrade"
+  | Just (WS.MalformedResponse response _) <- fromException e
+  , code <- WS.responseCode response
+  , code /= 101 =
+      RealtimeRefused code "the server refused the WebSocket upgrade"
   | Just (_ :: WS.HandshakeException) <- fromException e =
       RealtimeConnectionFailed "the WebSocket handshake failed"
   | otherwise = RealtimeConnectionFailed (clean (T.pack (displayException e)))

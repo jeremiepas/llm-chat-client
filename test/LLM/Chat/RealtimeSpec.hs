@@ -94,6 +94,25 @@ spec = describe "LLM.Chat.Realtime" $ do
       lookup "Authorization" (WS.requestHeaders req) `shouldBe` Just "Bearer sk-test"
       lookup "X-Trace" (WS.requestHeaders req) `shouldBe` Just "1"
       lookup "OpenAI-Beta" (WS.requestHeaders req) `shouldBe` Nothing
+  describe "failures" $ do
+    it "A refused upgrade gives its status without the key" $ do
+      let handler pc =
+            WS.rejectRequestWith pc WS.defaultRejectRequest {WS.rejectCode = 401, WS.rejectMessage = "Unauthorized"}
+      r <- withServer handler $ \endpoint -> openRealtime endpoint "m"
+      case r of
+        Left failure@(RealtimeRefused 401 _) -> do
+          show failure `shouldSatisfy` (not . T.isInfixOf "sk-test" . T.pack)
+          show failure `shouldSatisfy` (not . T.isInfixOf "127.0.0.1" . T.pack)
+        Left other -> expectationFailure ("unexpected failure: " <> show other)
+        Right _ -> expectationFailure "a session was opened"
+    it "A server close is reported with its code" $ do
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            WS.sendCloseCode conn 1011 ("overloaded" :: T.Text)
+            void (try @SomeException (forever (WS.receiveDataMessage conn)))
+      r <- withServer handler $ \endpoint ->
+        withRealtime endpoint "m" receiveEvent
+      r `shouldBe` Right (Left (RealtimeClosed 1011 "overloaded"))
   describe "closeRealtime" $ do
     it "does not fail when called twice" $ do
       ended <- newEmptyMVar
