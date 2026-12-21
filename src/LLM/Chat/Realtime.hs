@@ -2,8 +2,12 @@
 -- A Realtime session: one WebSocket connection per conversation with an
 -- OpenAI-compatible Realtime endpoint.
 --
--- Only some servers serve @\/v1\/realtime@: OpenAI, and a LiteLLM proxy in front of it. llama.cpp
--- and vLLM do not, and a session opened on them fails with a 'RealtimeFailure'. Failures are
+-- Only some servers serve @\/v1\/realtime@: OpenAI, a LiteLLM proxy in front of it, and llama.cpp
+-- from build b12129. vLLM does not, and a session opened on it fails with a 'RealtimeFailure'.
+-- llama.cpp takes PCM16 at 16000 Hz in and gives PCM16 at 24000 Hz out (read the rates from the
+-- @session.created@ event), has no server turn detection (commit the audio yourself), and accepts
+-- only session update, append, commit, clear, item create (user text and function output),
+-- response create and cancel. Failures are
 -- values, never exceptions (an asynchronous exception excepted), and none contains the API key or
 -- the host of the endpoint. The events are in "LLM.Chat.Realtime.Event".
 module LLM.Chat.Realtime

@@ -12,7 +12,7 @@ A client for OpenAI-compatible chat completion and embedding endpoints.
 Add the package to the `build-depends` of your cabal file:
 
 ```cabal
-build-depends: llm-chat-client ^>=0.1
+build-depends: llm-chat-client ^>=0.2
 ```
 
 ## Example
@@ -47,8 +47,11 @@ main = do
 
 `LLM.Chat.Realtime` opens one WebSocket session per conversation with the Realtime API of an
 OpenAI-compatible endpoint, and `LLM.Chat.Realtime.Event` holds the typed client and server events
-and their JSON. The servers that serve `/v1/realtime` are OpenAI and a LiteLLM proxy in front of
-it; llama.cpp and vLLM do not.
+and their JSON. The servers that serve `/v1/realtime` are OpenAI, a LiteLLM proxy in front of it,
+and llama.cpp from build b12129; vLLM does not. llama.cpp takes PCM16 at 16000 Hz in and gives
+PCM16 at 24000 Hz out (read the rates from `session.created`), has no server turn detection, and
+accepts only session update, append, commit, clear, item create (user text and function output),
+response create and cancel.
 
 The session address comes from the `Endpoint`, the way the chat completions address does: the path
 `/v1/realtime` under the base URL (never `/v1` twice), `http` becoming `ws` and `https` becoming
@@ -131,6 +134,73 @@ A server event whose `type` the library does not model is returned as `ServerOth
 and the whole JSON object. In the same way, a field of the session that `SessionConfig` does not
 model can be set with its free JSON object, which is merged last at the top level of `session` and
 wins over the typed fields.
+
+## Voice endpoints
+
+`LLM.Chat.Decision`, `LLM.Chat.Speech`, `LLM.Chat.Transcription` and `LLM.Chat.Router` hold the
+requests and replies of the llama.cpp server's decision, speech, transcription and router
+endpoints; `decide`, `synthesizeSpeech`, `withSpeechStream`, `streamSpeech` and `transcribe` in
+`LLM.Chat.Client` send them. Their addresses come from the `Endpoint`: `/v1/systemone` and
+`/v1/audio/transcriptions` under the base URL (never `/v1` twice), and `/tts`, `/models`,
+`/models/load` and `/models/unload` at the root of the server (the base URL without a trailing
+`/v1`). The key is sent as `Authorization: Bearer`, with the extra headers of the endpoint.
+
+Every call returns a `CallFailure` value, never an exception (an asynchronous exception excepted):
+an `EndpointFailure` (the address is not a URL, nothing answered), `CallRefused` with the status,
+the `Rejection` of `classifyRejection` and the message of the body, `CallBadAnswer` for a success
+body that cannot be read, and `CallPromptTooLarge` with the token count and the batch size when
+the server says the input is too large to process for its batch size. No failure text holds the API
+key or the parts of the address. Audio bytes are returned unchanged.
+
+A LiteLLM proxy passes decisions without files and transcription with `response_format=json`; it
+does not pass `/tts`, decision files or router management. Router management is served by a
+llama.cpp router only.
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+module Main (main) where
+
+import qualified Data.ByteString as BS
+import LLM.Chat.Client
+import LLM.Chat.Router
+import LLM.Chat.Speech
+import LLM.Chat.Transcription
+
+main :: IO ()
+main = do
+  client <- newClient (defaultEndpoint "http://127.0.0.1:8080/v1")
+
+  -- Speech, streamed: each chunk holds whole samples, in the format the server announced.
+  streamed <- streamSpeech client (defaultSpeechRequest "audio" "Bonjour") $ \format chunk ->
+    play format (float32ToPcm16 chunk)
+  either print pure streamed
+
+  -- A transcription of a WAV file.
+  audio <- BS.readFile "a.wav"
+  heard <- transcribe client (defaultTranscriptionRequest "audio" audio)
+  either print print heard
+
+  -- The models of a llama.cpp router.
+  models <- listRouterModels client
+  either print (mapM_ print) models
+
+play :: SampleFormat -> BS.ByteString -> IO ()
+play = undefined -- your audio output
+```
+
+A decision is a `DecisionRequest`: a model, a state (`DecisionText`, a JSON value, or none), optional
+files (build a data URL with `dataUrl`) and one `Question` per id, each a `choice`, a `score` or a
+`noul`. `decide` returns a `DecisionReply` with one typed `Answer` per question: the chosen option,
+the probability of every option and the confidence for a `choice`; the expected level, the legend,
+the probability of every level and the confidence for a `score`; the probability of true for a
+`noul`; and the usage. `parseDecisionReply` reads a reply body given the request it answers, and
+gives a `Left` that names what is missing.
+
+A speech reply carries its `SampleFormat` (encoding, rate, channels), read from the
+`Content-Type` or the WAV header and never assumed. `withSpeechStream` gives a stream whose format
+is known before the first read and whose chunks are delivered as they arrive; `stripWavHeader` and
+`float32ToPcm16` are the pure helpers. `listRouterModels`, `loadRouterModel` and
+`unloadRouterModel` manage the models of a llama.cpp router.
 
 ## Build and test
 

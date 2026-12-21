@@ -103,7 +103,9 @@ data Message
 -- | The sampling fields of a request, in the names the server reads. A
 -- preset is written on every request, even when it equals the server's
 -- defaults. Fields this module writes itself are listed in
--- 'reservedFields' and are ignored when they appear here.
+-- 'reservedFields' and are ignored when they appear here. Any other field is
+-- written as it is, @reasoning_effort@ included (for example @\"low\"@ or
+-- @\"high\"@), as long as 'requestThinking' is true.
 type Sampling = Map Text Value
 
 -- | The request fields this module writes itself. A sampling preset cannot
@@ -134,7 +136,9 @@ data ModelRequest = ModelRequest
   -- ^ Sampling fields such as temperature or top_p.
   , requestThinking :: Bool
   -- ^ Whether thinking is left to the server. When false, requests ask for
-  -- @reasoning_effort: none@.
+  -- @reasoning_effort: none@, written exactly once and winning over any
+  -- @reasoning_effort@ of 'requestSampling'. When true, a @reasoning_effort@
+  -- of 'requestSampling' is written as it is.
   , requestMaxTokens :: Int
   -- ^ The limit on the answer, in tokens.
   , requestNoFallback :: Bool
@@ -370,8 +374,10 @@ errorMessage = \case
     a <|> b = maybe b Just a
 
 -- | Classify an HTTP status and an error message into a 'Rejection'. A
--- refused key wins over everything, then a context-size failure, then an
--- unreachable server.
+-- refused key wins over everything, then a size failure, then an
+-- unreachable server. A size failure is a message about the context size, or
+-- one that says the input is @too large to process@ for the batch size, as
+-- llama.cpp does for a prompt or a decision larger than its batch.
 classifyRejection :: Int -> Text -> Rejection
 classifyRejection status message
   | status `elem` [401, 403] = RejectedCredentials
