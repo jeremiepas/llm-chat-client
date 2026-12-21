@@ -12,6 +12,9 @@ module LLM.Chat.Realtime.Event
   , ToolChoice (..)
   , defaultSessionConfig
   , sessionObject
+  , ServerEvent (..)
+  , ServerError (..)
+  , decodeServerEvent
   ) where
 
 import Data.Aeson
@@ -19,6 +22,7 @@ import Data.Aeson
   , Object
   , ToJSON (..)
   , Value (..)
+  , eitherDecode
   , object
   , withObject
   , (.:)
@@ -27,9 +31,11 @@ import Data.Aeson
   )
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
-import Data.Aeson.Types (Pair, Parser, parseMaybe)
+import Data.Aeson.Types (Pair, Parser, parseEither, parseMaybe)
+import Data.ByteString.Lazy (ByteString)
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Text (Text)
+import Data.Text qualified as T
 
 -- | An event the client sends. Every constructor takes the optional client @event_id@ first.
 data ClientEvent
@@ -348,3 +354,133 @@ instance FromJSON ConversationItem where
       texts want p = do
         ty <- p .: "type"
         if (ty :: Text) == want then p .: "text" else fail "other part"
+
+-- | The error of a server @error@ event.
+data ServerError = ServerError
+  { errorType :: Text
+  -- ^ The error @type@.
+  , errorCode :: Maybe Text
+  -- ^ The error @code@.
+  , errorMessage :: Text
+  -- ^ The human-readable @message@.
+  , errorParam :: Maybe Text
+  -- ^ The @param@ the error is about.
+  , errorEventId :: Maybe Text
+  -- ^ The @event_id@ of the client event that caused it.
+  }
+  deriving stock (Eq, Show)
+
+-- | An event the server sends. Every typed constructor takes the server @event_id@ first. The
+-- other fields follow the order of the matching event file of the reference.
+data ServerEvent
+  = -- | @session.created@: the event id and the @session@ object.
+    SessionCreated Text Object
+  | -- | @session.updated@: the event id and the @session@ object.
+    SessionUpdated Text Object
+  | -- | @error@: the event id and the error.
+    ServerErrorEvent Text ServerError
+  | -- | @input_audio_buffer.speech_started@: the event id, @audio_start_ms@ and @item_id@.
+    SpeechStarted Text Int Text
+  | -- | @input_audio_buffer.speech_stopped@: the event id, @audio_end_ms@ and @item_id@.
+    SpeechStopped Text Int Text
+  | -- | @input_audio_buffer.committed@: the event id, @item_id@ and the optional @previous_item_id@.
+    AudioBufferCommitted Text Text (Maybe Text)
+  | -- | @input_audio_buffer.cleared@.
+    AudioBufferCleared Text
+  | -- | @conversation.item.input_audio_transcription.delta@: the event id, @item_id@, the optional
+    -- @content_index@ and the @delta@.
+    TranscriptionDelta Text Text (Maybe Int) Text
+  | -- | @conversation.item.input_audio_transcription.completed@: the event id, @item_id@,
+    -- @content_index@ and the @transcript@.
+    TranscriptionCompleted Text Text Int Text
+  | -- | @response.created@: the event id and the @response@ object.
+    ResponseCreated Text Object
+  | -- | @response.done@: the event id and the @response@ object.
+    ResponseDone Text Object
+  | -- | @response.output_audio.delta@: the event id, @response_id@, @item_id@, @output_index@,
+    -- @content_index@ and the base64 @delta@.
+    OutputAudioDelta Text Text Text Int Int Text
+  | -- | @response.output_audio.done@: the event id, @response_id@, @item_id@, @output_index@ and
+    -- @content_index@.
+    OutputAudioDone Text Text Text Int Int
+  | -- | @response.output_audio_transcript.delta@: like 'OutputAudioDelta', with a text @delta@.
+    OutputAudioTranscriptDelta Text Text Text Int Int Text
+  | -- | @response.output_audio_transcript.done@: like 'OutputAudioDelta', with the @transcript@.
+    OutputAudioTranscriptDone Text Text Text Int Int Text
+  | -- | @response.output_text.delta@: like 'OutputAudioDelta', with a text @delta@.
+    OutputTextDelta Text Text Text Int Int Text
+  | -- | @response.output_text.done@: like 'OutputAudioDelta', with the @text@.
+    OutputTextDone Text Text Text Int Int Text
+  | -- | @response.function_call_arguments.delta@: the event id, @response_id@, @item_id@,
+    -- @output_index@, @call_id@ and the @delta@.
+    FunctionCallArgumentsDelta Text Text Text Int Text Text
+  | -- | @response.function_call_arguments.done@: the event id, @response_id@, @item_id@,
+    -- @output_index@, @call_id@, the function @name@ and the @arguments@ text.
+    FunctionCallArgumentsDone Text Text Text Int Text Text Text
+  | -- | @rate_limits.updated@: the event id and the @rate_limits@ objects.
+    RateLimitsUpdated Text [Object]
+  | -- | Any other event: its @type@ and the whole JSON object.
+    ServerOther Text Object
+  deriving stock (Eq, Show)
+
+-- | Decode a server frame. A frame of an unknown @type@ gives 'ServerOther'; a frame of a known
+-- @type@ whose fields do not match gives a 'Left' naming the type.
+decodeServerEvent :: ByteString -> Either Text ServerEvent
+decodeServerEvent bytes = do
+  o <- either (Left . T.pack) Right (eitherDecode bytes)
+  ty <- either (Left . T.pack) Right (parseEither (.: "type") o)
+  case parseEither (serverEvent ty) o of
+    Left e -> Left ("bad " <> ty <> " event: " <> T.pack e)
+    Right ev -> Right ev
+
+serverEvent :: Text -> Object -> Parser ServerEvent
+serverEvent ty o = case ty of
+  "session.created" -> SessionCreated <$> eid <*> o .: "session"
+  "session.updated" -> SessionUpdated <$> eid <*> o .: "session"
+  "error" -> do
+    e <- o .: "error"
+    err <-
+      ServerError
+        <$> e .: "type"
+        <*> e .:? "code"
+        <*> e .: "message"
+        <*> e .:? "param"
+        <*> e .:? "event_id"
+    ServerErrorEvent <$> eid <*> pure err
+  "input_audio_buffer.speech_started" ->
+    SpeechStarted <$> eid <*> o .: "audio_start_ms" <*> o .: "item_id"
+  "input_audio_buffer.speech_stopped" ->
+    SpeechStopped <$> eid <*> o .: "audio_end_ms" <*> o .: "item_id"
+  "input_audio_buffer.committed" ->
+    AudioBufferCommitted <$> eid <*> o .: "item_id" <*> o .:? "previous_item_id"
+  "input_audio_buffer.cleared" -> AudioBufferCleared <$> eid
+  "conversation.item.input_audio_transcription.delta" ->
+    TranscriptionDelta <$> eid <*> o .: "item_id" <*> o .:? "content_index" <*> o .: "delta"
+  "conversation.item.input_audio_transcription.completed" ->
+    TranscriptionCompleted <$> eid <*> o .: "item_id" <*> o .: "content_index" <*> o .: "transcript"
+  "response.created" -> ResponseCreated <$> eid <*> o .: "response"
+  "response.done" -> ResponseDone <$> eid <*> o .: "response"
+  "response.output_audio.delta" -> content OutputAudioDelta "delta"
+  "response.output_audio.done" -> OutputAudioDone <$> eid <*> o .: "response_id" <*> o .: "item_id" <*> o .: "output_index" <*> o .: "content_index"
+  "response.output_audio_transcript.delta" -> content OutputAudioTranscriptDelta "delta"
+  "response.output_audio_transcript.done" -> content OutputAudioTranscriptDone "transcript"
+  "response.output_text.delta" -> content OutputTextDelta "delta"
+  "response.output_text.done" -> content OutputTextDone "text"
+  "response.function_call_arguments.delta" ->
+    FunctionCallArgumentsDelta <$> eid <*> o .: "response_id" <*> o .: "item_id" <*> o .: "output_index" <*> o .: "call_id" <*> o .: "delta"
+  "response.function_call_arguments.done" ->
+    FunctionCallArgumentsDone
+      <$> eid
+      <*> o .: "response_id"
+      <*> o .: "item_id"
+      <*> o .: "output_index"
+      <*> o .: "call_id"
+      <*> o .: "name"
+      <*> o .: "arguments"
+  "rate_limits.updated" -> RateLimitsUpdated <$> eid <*> o .: "rate_limits"
+  _ -> pure (ServerOther ty o)
+  where
+    eid :: Parser Text
+    eid = o .: "event_id"
+    content mk field =
+      mk <$> eid <*> o .: "response_id" <*> o .: "item_id" <*> o .: "output_index" <*> o .: "content_index" <*> o .: field

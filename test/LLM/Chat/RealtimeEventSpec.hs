@@ -111,6 +111,37 @@ spec = describe "LLM.Chat.Realtime.Event" $ do
     it "round-trips every client event" $
       property $ forAll genEvent $ \ev -> fromJSON (toJSON ev) === Success ev
 
+  describe "server events" $ do
+    it "decodes a function call with its arguments" $
+      decodeServerEvent
+        "{\"type\":\"response.function_call_arguments.done\",\"event_id\":\"e1\",\"response_id\":\"r1\",\"item_id\":\"i1\",\"output_index\":0,\"call_id\":\"c1\",\"name\":\"get_time\",\"arguments\":\"{\\\"tz\\\":\\\"Europe/Paris\\\"}\"}"
+        `shouldBe` Right (FunctionCallArgumentsDone "e1" "r1" "i1" 0 "c1" "get_time" "{\"tz\":\"Europe/Paris\"}")
+
+    it "decodes a transcription" $
+      decodeServerEvent
+        "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"event_id\":\"e2\",\"item_id\":\"i2\",\"content_index\":0,\"transcript\":\"Quelle heure est-il ?\"}"
+        `shouldBe` Right (TranscriptionCompleted "e2" "i2" 0 "Quelle heure est-il ?")
+
+    it "keeps an unknown event whole" $
+      decodeServerEvent "{\"type\":\"mcp_list_tools.completed\",\"event_id\":\"e9\",\"item_id\":\"i9\"}"
+        `shouldBe` Right
+          ( ServerOther
+              "mcp_list_tools.completed"
+              (KM.fromList [("type", String "mcp_list_tools.completed"), ("event_id", String "e9"), ("item_id", String "i9")])
+          )
+
+    it "decodes an error event" $
+      decodeServerEvent "{\"type\":\"error\",\"event_id\":\"e3\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_value\",\"message\":\"bad\"}}"
+        `shouldBe` Right (ServerErrorEvent "e3" (ServerError "invalid_request_error" (Just "invalid_value") "bad" Nothing Nothing))
+
+    it "names the type of a known event with wrong fields" $
+      case decodeServerEvent "{\"type\":\"response.output_audio.delta\",\"event_id\":\"e4\"}" of
+        Left e -> e `shouldSatisfy` T.isInfixOf "response.output_audio.delta"
+        Right ev -> expectationFailure (show ev)
+
+    it "refuses a frame that is not a JSON object" $
+      decodeServerEvent "[1]" `shouldSatisfy` either (const True) (const False)
+
   describe "session configuration" $ do
     it "encodes server VAD and PCM audio, without instructions" $ do
       let cfg =
