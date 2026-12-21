@@ -1,7 +1,7 @@
 module LLM.Chat.RealtimeSpec (spec) where
 
 import Control.Concurrent (forkIO, killThread)
-import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryTakeMVar)
 import Control.Exception (Exception, SomeException, bracket, finally, fromException, throwIO, try)
 import Control.Monad (forM, forM_, forever, replicateM, void)
 import Data.ByteString (ByteString)
@@ -71,7 +71,8 @@ drainingServer ended pc = do
     Left e -> putMVar ended e
     Right () -> pure ()
 
--- The voice loop of the README, kept here so that it is compiled with the library.
+-- The voice loop of the README, kept here so that it is compiled and run. Keep it in sync with the
+-- README block (only the audio capture and output differ).
 voiceLoop :: Endpoint -> IO ()
 voiceLoop endpoint = do
   result <- withRealtime endpoint "gpt-realtime" $ \session -> do
@@ -91,7 +92,10 @@ voiceLoop endpoint = do
         }
 
 microphone :: Realtime.Session -> IO ()
-microphone session = forever (readChunk >>= void . appendAudio session)
+microphone session = do
+  chunk <- readChunk
+  sent <- appendAudio session chunk
+  either (const (pure ())) (const (microphone session)) sent
 
 speaker :: Realtime.Session -> IO ()
 speaker session = do
@@ -112,8 +116,12 @@ play _ = pure ()
 
 spec :: Spec
 spec = describe "LLM.Chat.Realtime" $ do
-  it "the README voice loop compiles" $
-    (voiceLoop `seq` ()) `shouldBe` ()
+  it "the README voice loop ends when the server closes the session" $ do
+    let handler pc = do
+          conn <- WS.acceptRequest pc
+          WS.sendCloseCode conn 1000 ("bye" :: T.Text)
+          void (try @SomeException (forever (WS.receiveDataMessage conn)))
+    withServer handler voiceLoop `shouldReturn` ()
   describe "realtimeUrl" $ do
     it "An https base URL becomes a wss URL" $
       realtimeUrl "https://gw.example.org" "gpt-realtime"
@@ -129,14 +137,36 @@ spec = describe "LLM.Chat.Realtime" $ do
         `shouldBe` Right "ws://localhost:9000/v1/realtime?model=m"
     it "refuses another scheme" $
       realtimeUrl "ftp://gw.example.org" "m" `shouldSatisfy` isLeft
+    it "refuses an empty host" $ do
+      realtimeUrl "http:///v1" "m" `shouldSatisfy` isLeft
+      realtimeUrl "http://:8080" "m" `shouldSatisfy` isLeft
+    it "refuses credentials in the base URL" $
+      realtimeUrl "https://user:pw@gw.example.org" "m" `shouldSatisfy` isLeft
     it "refuses a text that is not a URL" $
       realtimeUrl "gw.example.org" "m" `shouldSatisfy` isLeft
   describe "openRealtime" $ do
     it "A base URL with another scheme is refused without a connection" $ do
-      r <- openRealtime (defaultEndpoint "ftp://gw.example.org") "m"
+      connected <- newEmptyMVar
+      r <- withServer (\_ -> putMVar connected ()) $ \endpoint ->
+        openRealtime endpoint {endpointBaseUrl = T.replace "http://" "ftp://" (endpointBaseUrl endpoint)} "m"
       case r of
         Left (RealtimeNotConfigured _) -> pure ()
         Left other -> expectationFailure ("unexpected failure: " <> show other)
+        Right _ -> expectationFailure "a session was opened"
+      tryTakeMVar connected `shouldReturn` Nothing
+    it "sends no Authorization header for an empty API key" $ do
+      request <- newEmptyMVar
+      ended <- newEmptyMVar
+      let handler pc = putMVar request (WS.pendingRequest pc) >> drainingServer ended pc
+      withServer handler $ \endpoint -> do
+        r <- openRealtime endpoint {endpointApiKey = Just ""} "m"
+        either (expectationFailure . show) closeRealtime r
+      req <- takeMVar request
+      lookup "Authorization" (WS.requestHeaders req) `shouldBe` Nothing
+    it "does not name the host when the connection cannot be made" $ do
+      r <- openRealtime (defaultEndpoint "http://127.0.0.1:1") "m"
+      case r of
+        Left failure -> show failure `shouldSatisfy` (not . T.isInfixOf "127.0.0.1" . T.pack)
         Right _ -> expectationFailure "a session was opened"
     it "The handshake carries the path, the model and the key" $ do
       request <- newEmptyMVar
@@ -169,6 +199,16 @@ spec = describe "LLM.Chat.Realtime" $ do
       r <- withServer handler $ \endpoint ->
         withRealtime endpoint "m" receiveEvent
       r `shouldBe` Right (Left (RealtimeClosed 1011 "overloaded"))
+    it "redacts the value of a secret extra header from a close reason" $ do
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            WS.sendCloseCode conn 1008 ("bad key topsecret" :: T.Text)
+            void (try @SomeException (forever (WS.receiveDataMessage conn)))
+      r <- withServer handler $ \endpoint ->
+        withRealtime endpoint {endpointHeaders = [("api-key", "topsecret")]} "m" receiveEvent
+      case r of
+        Right (Left (RealtimeClosed 1008 reason)) -> reason `shouldSatisfy` (not . T.isInfixOf "topsecret")
+        other -> expectationFailure ("unexpected: " <> show other)
   describe "closeRealtime" $ do
     it "does not fail when called twice" $ do
       ended <- newEmptyMVar

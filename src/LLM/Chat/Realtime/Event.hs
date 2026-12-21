@@ -395,8 +395,8 @@ data ServerEvent
   | -- | @input_audio_buffer.cleared@.
     AudioBufferCleared Text
   | -- | @conversation.item.input_audio_transcription.delta@: the event id, @item_id@, the optional
-    -- @content_index@ and the @delta@.
-    TranscriptionDelta Text Text (Maybe Int) Text
+    -- @content_index@ and the optional @delta@ (a frame can carry only @logprobs@).
+    TranscriptionDelta Text Text (Maybe Int) (Maybe Text)
   | -- | @conversation.item.input_audio_transcription.completed@: the event id, @item_id@,
     -- @content_index@ and the @transcript@.
     TranscriptionCompleted Text Text Int Text
@@ -462,7 +462,7 @@ serverEvent ty o = case ty of
     AudioBufferCommitted <$> eid <*> o .: "item_id" <*> o .:? "previous_item_id"
   "input_audio_buffer.cleared" -> AudioBufferCleared <$> eid
   "conversation.item.input_audio_transcription.delta" ->
-    TranscriptionDelta <$> eid <*> o .: "item_id" <*> o .:? "content_index" <*> o .: "delta"
+    TranscriptionDelta <$> eid <*> o .: "item_id" <*> o .:? "content_index" <*> o .:? "delta"
   "conversation.item.input_audio_transcription.completed" ->
     TranscriptionCompleted <$> eid <*> o .: "item_id" <*> o .: "content_index" <*> o .: "transcript"
   "response.created" -> ResponseCreated <$> eid <*> o .: "response"

@@ -64,7 +64,7 @@ server VAD here, with `sessionObject` giving the `session` of `session.update`),
 module Main (main) where
 
 import Control.Concurrent (forkIO)
-import Control.Monad (forever, void)
+import Control.Monad (void)
 import Data.ByteString (ByteString)
 import LLM.Chat.Client
 import LLM.Chat.Realtime
@@ -89,9 +89,12 @@ main = do
         , sessionTurnDetection = Just (Just (ServerVad Nothing Nothing (Just 500)))
         }
 
--- Send what the microphone records, in chunks of raw PCM bytes.
+-- Send what the microphone records, in chunks of raw PCM bytes, until the session is closed.
 microphone :: Session -> IO ()
-microphone session = forever (readChunk >>= void . appendAudio session)
+microphone session = do
+  chunk <- readChunk
+  sent <- appendAudio session chunk
+  either (const (pure ())) (const (microphone session)) sent
 
 -- Play the audio the model speaks and answer its function calls, until the session fails.
 speaker :: Session -> IO ()

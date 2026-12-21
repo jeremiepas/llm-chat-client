@@ -29,7 +29,7 @@ module LLM.Chat.Realtime
   , answerFunctionCall
   ) where
 
-import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent (forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar
   ( MVar
   , modifyMVar
@@ -43,9 +43,9 @@ import Control.Concurrent.MVar
 import Control.Exception
   ( SomeAsyncException
   , SomeException
-  , displayException
   , fromException
   , mask
+  , mask_
   , onException
   , throwIO
   , try
@@ -61,7 +61,7 @@ import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
 import Data.Text.Read qualified as TR
-import LLM.Chat.Client (Endpoint (..), redact)
+import LLM.Chat.Client (Endpoint (..), endpointSecrets, redact)
 import LLM.Chat.Realtime.Event
   ( ClientEvent (..)
   , ConversationItem (..)
@@ -106,9 +106,9 @@ openRealtime endpoint model =
     Left reason -> pure (Left (RealtimeNotConfigured reason))
     Right url -> do
       let (secure, host, port, path) = splitUrl url
-          secrets = filter (not . T.null) (maybe [] pure (endpointApiKey endpoint) <> [T.pack host])
+          secrets = endpointSecrets endpoint
           headers =
-            [("Authorization", "Bearer " <> key) | Just key <- [endpointApiKey endpoint]]
+            [("Authorization", "Bearer " <> key) | Just key <- [endpointApiKey endpoint], not (T.null key)]
               <> endpointHeaders endpoint
           wsHeaders = [(CI.mk (encodeUtf8 n), encodeUtf8 v) | (n, v) <- headers]
           run
@@ -116,18 +116,21 @@ openRealtime endpoint model =
             | otherwise = WS.runClientWith host port path WS.defaultConnectionOptions wsHeaders
       ready <- newEmptyMVar
       release <- newEmptyMVar
-      tid <- forkIO $ do
-        r <- try (run (\conn -> putMVar ready (Right conn) >> takeMVar release))
-        case r of
-          Left e -> () <$ tryPutMVar ready (Left (failureOf secrets e))
-          Right () -> pure ()
-      outcome <- takeMVar ready `onException` killThread tid
-      case outcome of
-        Left failure -> pure (Left failure)
-        Right conn -> do
-          lock <- newMVar ()
-          closed <- newMVar False
-          pure (Right (Session conn lock closed release secrets))
+      -- Masked from here to the hand-off, so no asynchronous exception falls between the
+      -- connection being ready and the caller owning it; the transport thread runs unmasked.
+      mask_ $ do
+        tid <- forkIOWithUnmask $ \unmask -> unmask $ do
+          r <- try (run (\conn -> putMVar ready (Right conn) >> takeMVar release))
+          case r of
+            Left e -> () <$ tryPutMVar ready (Left (failureOf secrets e))
+            Right () -> pure ()
+        outcome <- takeMVar ready `onException` killThread tid
+        case outcome of
+          Left failure -> pure (Left failure)
+          Right conn -> do
+            lock <- newMVar ()
+            closed <- newMVar False
+            pure (Right (Session conn lock closed release secrets))
 
 -- | Close a session with a normal close frame. Safe to call more than once; later calls do nothing.
 closeRealtime :: Session -> IO ()
@@ -159,8 +162,10 @@ sendEvents session events =
     withMVar (sessionSendLock session) $ \() ->
       mapM_ (WS.sendTextData (sessionConnection session) . encode . toJSON) events
 
--- | The next server event, in the order the server sent it. A frame that does not decode is a
--- 'RealtimeBadFrame' and the session stays usable.
+-- | The next server event, in the order the server sent it. A binary frame, a frame that is not
+-- JSON and a frame whose fields do not match its @type@ are a 'RealtimeBadFrame', and the session
+-- stays usable. A broken WebSocket frame is a 'RealtimeConnectionFailed': the stream cannot be read
+-- further.
 receiveEvent :: Session -> IO (Either RealtimeFailure ServerEvent)
 receiveEvent session = do
   r <- attempt (WS.receiveDataMessage (sessionConnection session))
@@ -223,7 +228,7 @@ failureOf secrets e
   | Just (WS.CloseRequest code reason) <- fromException e =
       RealtimeClosed (fromIntegral code) (clean (decodeUtf8With lenientDecode (LBS.toStrict reason)))
   | Just WS.ConnectionClosed <- fromException e = RealtimeClosed 1006 "connection closed"
-  | Just (WS.ParseException _) <- fromException e = RealtimeBadFrame "malformed WebSocket frame"
+  | Just (WS.ParseException _) <- fromException e = RealtimeConnectionFailed "malformed WebSocket frame"
   | Just (WS.UnicodeException _) <- fromException e = RealtimeBadFrame "invalid UTF-8 in a frame"
   | Just (WS.RequestRejected _ response) <- fromException e =
       RealtimeRefused (WS.responseCode response) "the server refused the WebSocket upgrade"
@@ -233,7 +238,7 @@ failureOf secrets e
       RealtimeRefused code "the server refused the WebSocket upgrade"
   | Just (_ :: WS.HandshakeException) <- fromException e =
       RealtimeConnectionFailed "the WebSocket handshake failed"
-  | otherwise = RealtimeConnectionFailed (clean (T.pack (displayException e)))
+  | otherwise = RealtimeConnectionFailed "the connection to the endpoint failed"
   where
     clean = redact secrets
 
@@ -245,10 +250,19 @@ splitUrl url = (secure, T.unpack host, port, T.unpack path)
     secure = scheme == "wss"
     (authority, path0) = T.breakOn "/" (T.drop 3 rest)
     path = if T.null path0 then "/" else path0
+    defaultPort = if secure then 443 else 80
     (hostPart, portPart) = T.breakOnEnd ":" authority
-    (host, port) = case TR.decimal portPart of
-      Right (n, "") | not (T.null hostPart) -> (T.dropEnd 1 hostPart, n)
-      _ -> (authority, if secure then 443 else 80)
+    (host, port)
+      -- An IPv6 literal: the brackets are not part of the host.
+      | Just inner <- T.stripPrefix "[" authority
+      , (literal, after) <- T.breakOn "]" inner =
+          (literal, portOf (T.drop 1 after) defaultPort)
+      | otherwise = case TR.decimal portPart of
+          Right (n, "") | not (T.null hostPart) -> (T.dropEnd 1 hostPart, n)
+          _ -> (authority, defaultPort)
+    portOf text fallback = case T.stripPrefix ":" text of
+      Just digits | Right (n, "") <- TR.decimal digits -> n
+      _ -> fallback
 
 -- | The WebSocket URL of a session, from the address of an endpoint and a
 -- model name. The scheme @http@ becomes @ws@ and @https@ becomes @wss@; @ws@
@@ -263,9 +277,13 @@ realtimeUrl address model =
     (scheme, rest) -> do
       wsScheme <- mapScheme (T.toLower scheme)
       let remainder = T.drop 3 rest
-      if T.null (T.dropWhile (== '/') remainder)
+          authority = T.takeWhile (`notElem` ['/', '?', '#']) remainder
+      if T.null authority || T.isPrefixOf ":" authority
         then Left "the base URL has no host"
-        else Right (wsScheme <> "://" <> realtimePath remainder <> "?model=" <> percentEncode model)
+        else
+          if T.any (== '@') authority
+            then Left "the base URL must not hold credentials"
+            else Right (wsScheme <> "://" <> realtimePath remainder <> "?model=" <> percentEncode model)
   where
     percentEncode = decodeUtf8With lenientDecode . urlEncode True . encodeUtf8
 

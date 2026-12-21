@@ -28,6 +28,7 @@ module LLM.Chat.Client
   , createEmbeddings
     -- * Redaction
   , redact
+  , endpointSecrets
   ) where
 
 import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
@@ -218,7 +219,7 @@ postWith pathOf client body =
                     <> customHeaders
                     <> [(hAuthorization, "Bearer " <> encodeUtf8 key) | Just key <- [apiKey]]
               }
-          secrets = keySecrets <> addressParts (endpointBaseUrl endpoint)
+          secrets = endpointSecrets endpoint
       answered <-
         try (try (httpLbs request (clientManager client)))
           :: IO (Either SomeException (Either HttpException (Response LBS.ByteString)))
@@ -253,14 +254,22 @@ postWith pathOf client body =
       [ (CI.mk (encodeUtf8 name), encodeUtf8 value)
       | (name, value) <- endpointHeaders endpoint
       ]
+    lenient = decodeUtf8With lenientDecode
+
+-- | What of an endpoint must not be read in anything shown: its API key (when not empty), the
+-- values of its extra headers named @authorization@, @proxy-authorization@, @x-api-key@ or
+-- @api-key@, and the parts of its address (the address, its authority and its host, those of four
+-- characters or more). The HTTP client and the Realtime client both redact with this list.
+endpointSecrets :: Endpoint -> [Text]
+endpointSecrets endpoint = keySecrets <> addressParts (endpointBaseUrl endpoint)
+  where
     keySecrets =
-      maybe [] pure apiKey
+      [key | Just key <- [endpointApiKey endpoint], not (T.null key)]
         <> [ value
            | (name, value) <- endpointHeaders endpoint
            , T.toLower name `elem` ["authorization", "proxy-authorization", "x-api-key", "api-key"]
            , not (T.null value)
            ]
-    lenient = decodeUtf8With lenientDecode
 
 -- | What of an address must not be read anywhere: the address as written,
 -- without its last slashes, its authority, and its host. Longest first, so

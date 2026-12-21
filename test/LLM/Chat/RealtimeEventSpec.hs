@@ -122,6 +122,49 @@ spec = describe "LLM.Chat.Realtime.Event" $ do
         "{\"type\":\"conversation.item.input_audio_transcription.completed\",\"event_id\":\"e2\",\"item_id\":\"i2\",\"content_index\":0,\"transcript\":\"Quelle heure est-il ?\"}"
         `shouldBe` Right (TranscriptionCompleted "e2" "i2" 0 "Quelle heure est-il ?")
 
+    it "decodes the input audio buffer events" $ do
+      decodeServerEvent "{\"type\":\"input_audio_buffer.speech_started\",\"event_id\":\"e\",\"audio_start_ms\":120,\"item_id\":\"i\"}"
+        `shouldBe` Right (SpeechStarted "e" 120 "i")
+      decodeServerEvent "{\"type\":\"input_audio_buffer.speech_stopped\",\"event_id\":\"e\",\"audio_end_ms\":900,\"item_id\":\"i\"}"
+        `shouldBe` Right (SpeechStopped "e" 900 "i")
+      decodeServerEvent "{\"type\":\"input_audio_buffer.committed\",\"event_id\":\"e\",\"item_id\":\"i\",\"previous_item_id\":\"p\"}"
+        `shouldBe` Right (AudioBufferCommitted "e" "i" (Just "p"))
+      decodeServerEvent "{\"type\":\"input_audio_buffer.committed\",\"event_id\":\"e\",\"item_id\":\"i\",\"previous_item_id\":null}"
+        `shouldBe` Right (AudioBufferCommitted "e" "i" Nothing)
+      decodeServerEvent "{\"type\":\"input_audio_buffer.committed\",\"event_id\":\"e\",\"item_id\":\"i\"}"
+        `shouldBe` Right (AudioBufferCommitted "e" "i" Nothing)
+      decodeServerEvent "{\"type\":\"input_audio_buffer.cleared\",\"event_id\":\"e\"}"
+        `shouldBe` Right (AudioBufferCleared "e")
+
+    it "decodes a transcription delta, whose delta is optional" $ do
+      decodeServerEvent "{\"type\":\"conversation.item.input_audio_transcription.delta\",\"event_id\":\"e\",\"item_id\":\"i\",\"content_index\":1,\"delta\":\"Qu\"}"
+        `shouldBe` Right (TranscriptionDelta "e" "i" (Just 1) (Just "Qu"))
+      decodeServerEvent "{\"type\":\"conversation.item.input_audio_transcription.delta\",\"event_id\":\"e\",\"item_id\":\"i\",\"logprobs\":[]}"
+        `shouldBe` Right (TranscriptionDelta "e" "i" Nothing Nothing)
+      decodeServerEvent "{\"type\":\"conversation.item.input_audio_transcription.delta\",\"event_id\":\"e\",\"item_id\":\"i\",\"delta\":null}"
+        `shouldBe` Right (TranscriptionDelta "e" "i" Nothing Nothing)
+
+    it "decodes the response events" $ do
+      let response = KM.fromList [("id", String "r1")]
+      decodeServerEvent "{\"type\":\"response.created\",\"event_id\":\"e\",\"response\":{\"id\":\"r1\"}}"
+        `shouldBe` Right (ResponseCreated "e" response)
+      decodeServerEvent "{\"type\":\"response.output_audio.done\",\"event_id\":\"e\",\"response_id\":\"r\",\"item_id\":\"i\",\"output_index\":1,\"content_index\":2}"
+        `shouldBe` Right (OutputAudioDone "e" "r" "i" 1 2)
+      decodeServerEvent "{\"type\":\"response.output_audio_transcript.delta\",\"event_id\":\"e\",\"response_id\":\"r\",\"item_id\":\"i\",\"output_index\":1,\"content_index\":2,\"delta\":\"Bon\"}"
+        `shouldBe` Right (OutputAudioTranscriptDelta "e" "r" "i" 1 2 "Bon")
+      decodeServerEvent "{\"type\":\"response.output_audio_transcript.done\",\"event_id\":\"e\",\"response_id\":\"r\",\"item_id\":\"i\",\"output_index\":1,\"content_index\":2,\"transcript\":\"Bonjour\"}"
+        `shouldBe` Right (OutputAudioTranscriptDone "e" "r" "i" 1 2 "Bonjour")
+      decodeServerEvent "{\"type\":\"response.output_text.done\",\"event_id\":\"e\",\"response_id\":\"r\",\"item_id\":\"i\",\"output_index\":1,\"content_index\":2,\"text\":\"Bonjour\"}"
+        `shouldBe` Right (OutputTextDone "e" "r" "i" 1 2 "Bonjour")
+      decodeServerEvent "{\"type\":\"response.function_call_arguments.delta\",\"event_id\":\"e\",\"response_id\":\"r\",\"item_id\":\"i\",\"output_index\":0,\"call_id\":\"c\",\"delta\":\"{\\\"t\"}"
+        `shouldBe` Right (FunctionCallArgumentsDelta "e" "r" "i" 0 "c" "{\"t")
+
+    it "decodes the rate limits" $
+      decodeServerEvent "{\"type\":\"rate_limits.updated\",\"event_id\":\"e\",\"rate_limits\":[{\"name\":\"requests\",\"limit\":100,\"remaining\":99,\"reset_seconds\":1.5}]}"
+        `shouldSatisfy` \case
+          Right (RateLimitsUpdated "e" [limit]) -> KM.lookup "name" limit == Just (String "requests")
+          _ -> False
+
     it "keeps an unknown event whole" $
       decodeServerEvent "{\"type\":\"mcp_list_tools.completed\",\"event_id\":\"e9\",\"item_id\":\"i9\"}"
         `shouldBe` Right
