@@ -4,6 +4,7 @@ import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (Exception, SomeException, bracket, finally, fromException, throwIO, try)
 import Control.Monad (forM, forM_, forever, replicateM, void)
+import Data.ByteString (ByteString)
 import Data.Aeson (Value (..), decode, encode, object, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString qualified as BS
@@ -22,7 +23,17 @@ import LLM.Chat.Realtime
   , sendEvent
   , withRealtime
   )
-import LLM.Chat.Realtime.Event (ClientEvent (..), ServerError (..), ServerEvent (..))
+import LLM.Chat.Realtime qualified as Realtime
+import LLM.Chat.Realtime.Event
+  ( AudioFormat (..)
+  , ClientEvent (..)
+  , ServerError (..)
+  , ServerEvent (..)
+  , TurnDetection (..)
+  , SessionConfig (..)
+  , defaultSessionConfig
+  , sessionObject
+  )
 import Network.Socket qualified as N
 import Network.WebSockets qualified as WS
 import Test.Hspec
@@ -60,8 +71,49 @@ drainingServer ended pc = do
     Left e -> putMVar ended e
     Right () -> pure ()
 
+-- The voice loop of the README, kept here so that it is compiled with the library.
+voiceLoop :: Endpoint -> IO ()
+voiceLoop endpoint = do
+  result <- withRealtime endpoint "gpt-realtime" $ \session -> do
+    void (sendEvent session (SessionUpdate Nothing (sessionObject config)))
+    void (forkIO (microphone session))
+    speaker session
+  either print pure result
+  where
+    config =
+      defaultSessionConfig
+        { sessionInstructions = Just "Answer briefly."
+        , sessionOutputModalities = Just ["audio"]
+        , sessionInputFormat = Just AudioPcm
+        , sessionOutputFormat = Just AudioPcm
+        , sessionVoice = Just "marin"
+        , sessionTurnDetection = Just (Just (ServerVad Nothing Nothing (Just 500)))
+        }
+
+microphone :: Realtime.Session -> IO ()
+microphone session = forever (readChunk >>= void . appendAudio session)
+
+speaker :: Realtime.Session -> IO ()
+speaker session = do
+  received <- receiveEvent session
+  case received of
+    Left failure -> print failure
+    Right event
+      | Just bytes <- audioDeltaBytes event -> play bytes >> speaker session
+    Right (FunctionCallArgumentsDone _ _ _ _ callId "get_time" _) ->
+      answerFunctionCall session callId "14:05" >> speaker session
+    Right _ -> speaker session
+
+readChunk :: IO ByteString
+readChunk = pure BS.empty
+
+play :: ByteString -> IO ()
+play _ = pure ()
+
 spec :: Spec
 spec = describe "LLM.Chat.Realtime" $ do
+  it "the README voice loop compiles" $
+    (voiceLoop `seq` ()) `shouldBe` ()
   describe "realtimeUrl" $ do
     it "An https base URL becomes a wss URL" $
       realtimeUrl "https://gw.example.org" "gpt-realtime"

@@ -57,14 +57,14 @@ The handshake carries `Authorization: Bearer <key>` when the endpoint has a key,
 headers of the endpoint. It sends no `OpenAI-Beta` header.
 
 A voice loop opens a session, configures it with a `SessionConfig` (PCM audio at 24000 Hz and
-server VAD here), appends microphone audio, plays the audio deltas, and answers function calls:
+server VAD here, with `sessionObject` giving the `session` of `session.update`), appends microphone audio, plays the audio deltas, and answers function calls:
 
 ```haskell
 {-# LANGUAGE OverloadedStrings #-}
 module Main (main) where
 
-import Control.Concurrent.Async (concurrently_)
-import Control.Monad (forever)
+import Control.Concurrent (forkIO)
+import Control.Monad (forever, void)
 import Data.ByteString (ByteString)
 import LLM.Chat.Client
 import LLM.Chat.Realtime
@@ -74,35 +74,36 @@ main :: IO ()
 main = do
   let endpoint = (defaultEndpoint "https://api.example.org") {endpointApiKey = Just "sk-..."}
   result <- withRealtime endpoint "gpt-realtime" $ \session -> do
-    sendEvent session (SessionUpdate Nothing config)
-    concurrently_ (microphone session) (speaker session)
+    void (sendEvent session (SessionUpdate Nothing (sessionObject config)))
+    void (forkIO (microphone session))
+    speaker session
   either print pure result
   where
     config =
       defaultSessionConfig
         { sessionInstructions = Just "Answer briefly."
-        , sessionOutputModalities = Just [AudioModality]
-        , sessionInputFormat = Just (PcmAudio 24000)
-        , sessionOutputFormat = Just (PcmAudio 24000)
+        , sessionOutputModalities = Just ["audio"]
+        , sessionInputFormat = Just AudioPcm
+        , sessionOutputFormat = Just AudioPcm
         , sessionVoice = Just "marin"
-        , sessionTurnDetection = Just (ServerVad Nothing Nothing (Just 500))
+        , sessionTurnDetection = Just (Just (ServerVad Nothing Nothing (Just 500)))
         }
 
 -- Send what the microphone records, in chunks of raw PCM bytes.
 microphone :: Session -> IO ()
-microphone session = forever (readChunk >>= appendAudio session)
+microphone session = forever (readChunk >>= void . appendAudio session)
 
--- Play the audio the model speaks and answer its function calls.
+-- Play the audio the model speaks and answer its function calls, until the session fails.
 speaker :: Session -> IO ()
-speaker session = forever $ do
+speaker session = do
   received <- receiveEvent session
   case received of
     Left failure -> print failure
     Right event
-      | Just bytes <- audioDeltaBytes event -> play bytes
-    Right (ServerFunctionCallDone _ _ callId "get_time" _) ->
-      answerFunctionCall session callId "14:05"
-    Right _ -> pure ()
+      | Just bytes <- audioDeltaBytes event -> play bytes >> speaker session
+    Right (FunctionCallArgumentsDone _ _ _ _ callId "get_time" _) ->
+      answerFunctionCall session callId "14:05" >> speaker session
+    Right _ -> speaker session
 
 readChunk :: IO ByteString
 readChunk = undefined -- your audio capture
