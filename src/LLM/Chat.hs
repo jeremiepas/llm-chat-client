@@ -118,7 +118,6 @@ reservedFields =
   , "tool_choice"
   , "parallel_tool_calls"
   , "max_tokens"
-  , "reasoning_effort"
   , "disable_fallbacks"
   , "response_format"
   , "stream"
@@ -160,7 +159,11 @@ requestEncoding request =
         <> E.pair "max_tokens" (E.int (requestMaxTokens request))
         <> foldMap
           (\(name, value) -> E.pair (K.fromText name) (E.value value))
-          [field | field@(name, _) <- Map.toAscList (requestSampling request), name `notElem` reservedFields]
+          [ field
+          | field@(name, _) <- Map.toAscList (requestSampling request)
+          , name `notElem` reservedFields
+          , requestThinking request || name /= "reasoning_effort"
+          ]
         <> (if requestThinking request then mempty else E.pair "reasoning_effort" (E.text "none"))
         <> (if requestNoFallback request then E.pair "disable_fallbacks" (E.bool True) else mempty)
     )
