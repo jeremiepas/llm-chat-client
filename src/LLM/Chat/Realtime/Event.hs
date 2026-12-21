@@ -4,6 +4,14 @@ module LLM.Chat.Realtime.Event
   , ConversationItem (..)
   , UserContent (..)
   , clientEventType
+  , SessionConfig (..)
+  , AudioFormat (..)
+  , TurnDetection (..)
+  , InputTranscription (..)
+  , FunctionTool (..)
+  , ToolChoice (..)
+  , defaultSessionConfig
+  , sessionObject
   ) where
 
 import Data.Aeson
@@ -18,6 +26,7 @@ import Data.Aeson
   , (.=)
   )
 import Data.Aeson.Key qualified as Key
+import Data.Aeson.KeyMap qualified as KM
 import Data.Aeson.Types (Pair, Parser, parseMaybe)
 import Data.Maybe (catMaybes, fromMaybe)
 import Data.Text (Text)
@@ -70,6 +79,165 @@ data UserContent
   | -- | An @input_audio@ part: the base64 audio and the optional transcript.
     InputAudio Text (Maybe Text)
   deriving stock (Eq, Show)
+
+-- | The configuration of a session, sent as the @session@ of @session.update@. A field left
+-- 'Nothing' is not written.
+data SessionConfig = SessionConfig
+  { sessionInstructions :: Maybe Text
+  -- ^ The system instructions.
+  , sessionOutputModalities :: Maybe [Text]
+  -- ^ The @output_modalities@: @"text"@ or @"audio"@.
+  , sessionInputFormat :: Maybe AudioFormat
+  -- ^ The format of the audio the client sends.
+  , sessionOutputFormat :: Maybe AudioFormat
+  -- ^ The format of the audio the server sends.
+  , sessionVoice :: Maybe Text
+  -- ^ The output voice.
+  , sessionTurnDetection :: Maybe (Maybe TurnDetection)
+  -- ^ 'Nothing' leaves it unset, @Just Nothing@ writes @null@ (no turn detection).
+  , sessionInputTranscription :: Maybe InputTranscription
+  -- ^ The transcription of the input audio.
+  , sessionTools :: Maybe [FunctionTool]
+  -- ^ The function tools.
+  , sessionToolChoice :: Maybe ToolChoice
+  -- ^ How the model picks a tool.
+  , sessionExtra :: Object
+  -- ^ A free object merged last at the top level of @session@; its keys win over the typed fields.
+  }
+  deriving stock (Eq, Show)
+
+-- | A session configuration with every field unset.
+defaultSessionConfig :: SessionConfig
+defaultSessionConfig =
+  SessionConfig
+    { sessionInstructions = Nothing
+    , sessionOutputModalities = Nothing
+    , sessionInputFormat = Nothing
+    , sessionOutputFormat = Nothing
+    , sessionVoice = Nothing
+    , sessionTurnDetection = Nothing
+    , sessionInputTranscription = Nothing
+    , sessionTools = Nothing
+    , sessionToolChoice = Nothing
+    , sessionExtra = KM.empty
+    }
+
+-- | An audio format of the session.
+data AudioFormat
+  = -- | @audio/pcm@ at 24000 Hz.
+    AudioPcm
+  | -- | @audio/pcmu@ (G.711 μ-law).
+    AudioPcmu
+  | -- | @audio/pcma@ (G.711 A-law).
+    AudioPcma
+  deriving stock (Eq, Show)
+
+-- | The turn detection of the input audio.
+data TurnDetection
+  = -- | @server_vad@: the threshold, the prefix padding and the silence duration in ms.
+    ServerVad (Maybe Double) (Maybe Int) (Maybe Int)
+  | -- | @semantic_vad@: the eagerness (@low@, @medium@, @high@ or @auto@).
+    SemanticVad (Maybe Text)
+  deriving stock (Eq, Show)
+
+-- | The transcription of the input audio: the model and the language.
+data InputTranscription = InputTranscription
+  { transcriptionModel :: Maybe Text
+  -- ^ The transcription model.
+  , transcriptionLanguage :: Maybe Text
+  -- ^ The language of the input audio.
+  }
+  deriving stock (Eq, Show)
+
+-- | A function tool the model may call.
+data FunctionTool = FunctionTool
+  { toolName :: Text
+  -- ^ The function name.
+  , toolDescription :: Maybe Text
+  -- ^ What the function does.
+  , toolParameters :: Maybe Value
+  -- ^ The JSON schema of the parameters.
+  }
+  deriving stock (Eq, Show)
+
+-- | How the model picks a tool.
+data ToolChoice
+  = -- | @auto@.
+    ToolChoiceAuto
+  | -- | @none@.
+    ToolChoiceNone
+  | -- | @required@.
+    ToolChoiceRequired
+  | -- | One function, by name.
+    ToolChoiceFunction Text
+  deriving stock (Eq, Show)
+
+instance ToJSON AudioFormat where
+  toJSON = \case
+    AudioPcm -> object ["type" .= ("audio/pcm" :: Text), "rate" .= (24000 :: Int)]
+    AudioPcmu -> object ["type" .= ("audio/pcmu" :: Text)]
+    AudioPcma -> object ["type" .= ("audio/pcma" :: Text)]
+
+instance ToJSON TurnDetection where
+  toJSON = \case
+    ServerVad th pad sil ->
+      object
+        ( ("type" .= ("server_vad" :: Text))
+            : catMaybes [opt "threshold" th, opt "prefix_padding_ms" pad, opt "silence_duration_ms" sil]
+        )
+    SemanticVad e -> object (("type" .= ("semantic_vad" :: Text)) : catMaybes [opt "eagerness" e])
+
+instance ToJSON InputTranscription where
+  toJSON t =
+    object (catMaybes [opt "model" (transcriptionModel t), opt "language" (transcriptionLanguage t)])
+
+instance ToJSON FunctionTool where
+  toJSON t =
+    object
+      ( [ "type" .= ("function" :: Text)
+        , "name" .= toolName t
+        ]
+          <> catMaybes [opt "description" (toolDescription t), opt "parameters" (toolParameters t)]
+      )
+
+instance ToJSON ToolChoice where
+  toJSON = \case
+    ToolChoiceAuto -> String "auto"
+    ToolChoiceNone -> String "none"
+    ToolChoiceRequired -> String "required"
+    ToolChoiceFunction n -> object ["type" .= ("function" :: Text), "name" .= n]
+
+-- | A nested object, left out when it has no key.
+nonEmpty :: Key.Key -> [Pair] -> Maybe Pair
+nonEmpty _ [] = Nothing
+nonEmpty k ps = Just (k .= object ps)
+
+-- | The @session@ object of a configuration: @type@ is @"realtime"@, unset fields are left out and
+-- 'sessionExtra' is merged last so its keys win.
+sessionObject :: SessionConfig -> Object
+sessionObject c = KM.union (sessionExtra c) typed
+  where
+    typed =
+      KM.fromList
+        ( ("type" .= ("realtime" :: Text))
+            : catMaybes
+              [ opt "instructions" (sessionInstructions c)
+              , opt "output_modalities" (sessionOutputModalities c)
+              , nonEmpty "audio" (catMaybes [nonEmpty "input" input, nonEmpty "output" output])
+              , opt "tools" (sessionTools c)
+              , opt "tool_choice" (sessionToolChoice c)
+              ]
+        )
+    input =
+      catMaybes
+        [ opt "format" (sessionInputFormat c)
+        , opt "transcription" (sessionInputTranscription c)
+        , opt "turn_detection" (sessionTurnDetection c)
+        ]
+    output = catMaybes [opt "format" (sessionOutputFormat c), opt "voice" (sessionVoice c)]
+
+instance ToJSON SessionConfig where
+  toJSON = Object . sessionObject
 
 -- | The @type@ string of a client event.
 clientEventType :: ClientEvent -> Text

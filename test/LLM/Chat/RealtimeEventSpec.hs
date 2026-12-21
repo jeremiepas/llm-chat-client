@@ -110,3 +110,68 @@ spec = describe "LLM.Chat.Realtime.Event" $ do
 
     it "round-trips every client event" $
       property $ forAll genEvent $ \ev -> fromJSON (toJSON ev) === Success ev
+
+  describe "session configuration" $ do
+    it "encodes server VAD and PCM audio, without instructions" $ do
+      let cfg =
+            defaultSessionConfig
+              { sessionOutputModalities = Just ["audio"]
+              , sessionVoice = Just "marin"
+              , sessionInputFormat = Just AudioPcm
+              , sessionOutputFormat = Just AudioPcm
+              , sessionTurnDetection = Just (Just (ServerVad Nothing Nothing (Just 500)))
+              }
+          pcm = object ["type" .= ("audio/pcm" :: Text), "rate" .= (24000 :: Int)]
+      toJSON cfg
+        `shouldBe` object
+          [ "type" .= ("realtime" :: Text)
+          , "output_modalities" .= ["audio" :: Text]
+          , "audio"
+              .= object
+                [ "input"
+                    .= object
+                      [ "format" .= pcm
+                      , "turn_detection"
+                          .= object ["type" .= ("server_vad" :: Text), "silence_duration_ms" .= (500 :: Int)]
+                      ]
+                , "output" .= object ["format" .= pcm, "voice" .= ("marin" :: Text)]
+                ]
+          ]
+      KM.member "instructions" (sessionObject cfg) `shouldBe` False
+
+    it "writes only the type for the default configuration" $
+      toJSON defaultSessionConfig `shouldBe` object ["type" .= ("realtime" :: Text)]
+
+    it "writes no turn detection as null, distinct from unset" $ do
+      let at c = KM.lookup "audio" (sessionObject c)
+      at defaultSessionConfig `shouldBe` Nothing
+      at defaultSessionConfig {sessionTurnDetection = Just Nothing}
+        `shouldBe` Just (object ["input" .= object ["turn_detection" .= Null]])
+
+    it "encodes tools and tool choice" $ do
+      let cfg =
+            defaultSessionConfig
+              { sessionTools =
+                  Just [FunctionTool "get_time" (Just "Time") (Just (object ["type" .= ("object" :: Text)]))]
+              , sessionToolChoice = Just (ToolChoiceFunction "get_time")
+              }
+          o = sessionObject cfg
+      KM.lookup "tool_choice" o
+        `shouldBe` Just (object ["type" .= ("function" :: Text), "name" .= ("get_time" :: Text)])
+      KM.lookup "tools" o
+        `shouldBe` Just
+          ( toJSON
+              [ object
+                  [ "type" .= ("function" :: Text)
+                  , "name" .= ("get_time" :: Text)
+                  , "description" .= ("Time" :: Text)
+                  , "parameters" .= object ["type" .= ("object" :: Text)]
+                  ]
+              ]
+          )
+
+    it "lets the free object win over the typed fields" $ do
+      let extra = KM.fromList [("max_output_tokens", Number 200), ("instructions", String "Be very brief")]
+          o = sessionObject defaultSessionConfig {sessionInstructions = Just "Be brief", sessionExtra = extra}
+      KM.lookup "max_output_tokens" o `shouldBe` Just (Number 200)
+      KM.lookup "instructions" o `shouldBe` Just (String "Be very brief")
