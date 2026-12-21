@@ -77,7 +77,8 @@ test-suite spec
   type:             exitcode-stdio-1.0
   hs-source-dirs:   test
   main-is:          Spec.hs
-  other-modules:    LLM.Chat.ClientSpec
+  other-modules:    LLM.Chat.FakeHttp
+                    LLM.Chat.ClientSpec
                     LLM.Chat.DecisionSpec
                     LLM.Chat.EmbeddingCacheSpec
                     LLM.Chat.EmbeddingSpec
