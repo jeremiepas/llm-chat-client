@@ -6,11 +6,14 @@ import Control.Exception (Exception, SomeException, bracket, finally, fromExcept
 import Control.Monad (forM, forM_, forever, replicateM, void)
 import Data.Aeson (Value (..), decode, encode, object, (.=))
 import Data.Aeson.KeyMap qualified as KM
+import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.Text qualified as T
 import LLM.Chat.Client (Endpoint (..), defaultEndpoint)
 import LLM.Chat.Realtime
   ( RealtimeFailure (..)
+  , appendAudio
+  , audioDeltaBytes
   , closeRealtime
   , openRealtime
   , realtimeUrl
@@ -222,6 +225,36 @@ spec = describe "LLM.Chat.Realtime" $ do
         case decode m of
           Just (Object o) -> KM.lookup "type" o `shouldBe` Just (String "input_audio_buffer.append")
           _ -> expectationFailure ("not a JSON object: " <> show m)
+  describe "voice-loop helpers" $ do
+    it "Audio bytes survive the trip" $ do
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            msg <- WS.receiveData conn
+            case decode msg of
+              Just (Object o) | Just (String audio) <- KM.lookup "audio" o ->
+                WS.sendTextData conn . encode $
+                  object
+                    [ "type" .= ("response.output_audio.delta" :: T.Text)
+                    , "event_id" .= ("e1" :: T.Text)
+                    , "response_id" .= ("r1" :: T.Text)
+                    , "item_id" .= ("i1" :: T.Text)
+                    , "output_index" .= (0 :: Int)
+                    , "content_index" .= (0 :: Int)
+                    , "delta" .= audio
+                    ]
+              _ -> pure ()
+            void (try @SomeException (forever (WS.receiveDataMessage conn)))
+      r <- withServer handler $ \endpoint ->
+        withRealtime endpoint "m" $ \session -> do
+          sent <- appendAudio session (BS.pack [0, 1, 2, 255])
+          (,) sent <$> receiveEvent session
+      case r of
+        Right (Right (), Right ev) -> audioDeltaBytes ev `shouldBe` Just (BS.pack [0, 1, 2, 255])
+        other -> expectationFailure ("unexpected: " <> show other)
+    it "audioDeltaBytes gives Nothing for a text delta" $
+      audioDeltaBytes (OutputTextDelta "e" "r" "i" 0 0 "AAEC/w==") `shouldBe` Nothing
+    it "audioDeltaBytes gives Nothing for base64 that does not decode" $
+      audioDeltaBytes (OutputAudioDelta "e" "r" "i" 0 0 "not base64!") `shouldBe` Nothing
   where
     delta eid d =
       encode

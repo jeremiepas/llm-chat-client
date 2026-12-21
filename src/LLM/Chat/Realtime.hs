@@ -12,6 +12,14 @@ module LLM.Chat.Realtime
   , withRealtime
   , sendEvent
   , receiveEvent
+
+    -- * Voice-loop helpers
+  , appendAudio
+  , audioDeltaBytes
+  , commitAudio
+  , clearAudio
+  , requestResponse
+  , cancelResponse
   ) where
 
 import Control.Concurrent (forkIO, killThread)
@@ -37,6 +45,8 @@ import Control.Exception
   , finally
   )
 import Data.Aeson (encode, toJSON)
+import Data.ByteString (ByteString)
+import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.Text (Text)
@@ -46,8 +56,8 @@ import Data.Text.Encoding.Error (lenientDecode)
 import Data.Text.Read qualified as TR
 import LLM.Chat.Client (Endpoint (..), redact)
 import LLM.Chat.Realtime.Event
-  ( ClientEvent
-  , ServerEvent
+  ( ClientEvent (..)
+  , ServerEvent (..)
   , decodeServerEvent
   )
 import Network.HTTP.Types.URI (urlEncode)
@@ -153,6 +163,34 @@ receiveEvent session = do
       either (Left . RealtimeBadFrame . redact secrets) Right (decodeServerEvent bytes)
   where
     secrets = sessionSecrets session
+
+-- | Send raw audio bytes as @input_audio_buffer.append@, base64-encoded.
+appendAudio :: Session -> ByteString -> IO (Either RealtimeFailure ())
+appendAudio session bytes =
+  sendEvent session (InputAudioBufferAppend Nothing (decodeUtf8With lenientDecode (B64.encode bytes)))
+
+-- | The raw bytes of the base64 audio of a @response.output_audio.delta@ event. 'Nothing' for every
+-- other event and for audio that does not decode.
+audioDeltaBytes :: ServerEvent -> Maybe ByteString
+audioDeltaBytes = \case
+  OutputAudioDelta _ _ _ _ _ audio -> either (const Nothing) Just (B64.decode (encodeUtf8 audio))
+  _ -> Nothing
+
+-- | Send @input_audio_buffer.commit@.
+commitAudio :: Session -> IO (Either RealtimeFailure ())
+commitAudio session = sendEvent session (InputAudioBufferCommit Nothing)
+
+-- | Send @input_audio_buffer.clear@.
+clearAudio :: Session -> IO (Either RealtimeFailure ())
+clearAudio session = sendEvent session (InputAudioBufferClear Nothing)
+
+-- | Send @response.create@ with no overrides.
+requestResponse :: Session -> IO (Either RealtimeFailure ())
+requestResponse session = sendEvent session (ResponseCreate Nothing Nothing)
+
+-- | Send @response.cancel@ for the response in progress.
+cancelResponse :: Session -> IO (Either RealtimeFailure ())
+cancelResponse session = sendEvent session (ResponseCancel Nothing Nothing)
 
 -- Run an action; an asynchronous exception is rethrown, any other becomes a 'Left'.
 attempt :: IO a -> IO (Either SomeException a)
