@@ -3,12 +3,191 @@
 module LLM.Chat.Realtime
   ( -- * Session URL
     realtimeUrl
+
+    -- * Sessions
+  , Session
+  , RealtimeFailure (..)
+  , openRealtime
+  , closeRealtime
+  , withRealtime
+  , sendEvent
+  , receiveEvent
   ) where
 
+import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent.MVar
+  ( MVar
+  , modifyMVar
+  , newEmptyMVar
+  , newMVar
+  , putMVar
+  , takeMVar
+  , tryPutMVar
+  , withMVar
+  )
+import Control.Exception
+  ( SomeAsyncException
+  , SomeException
+  , displayException
+  , fromException
+  , mask
+  , onException
+  , throwIO
+  , try
+  , finally
+  )
+import Data.Aeson (encode, toJSON)
+import Data.ByteString.Lazy qualified as LBS
+import Data.CaseInsensitive qualified as CI
 import Data.Text (Text)
-import qualified Data.Text as T
-import qualified Data.Text.Encoding as TE
+import Data.Text qualified as T
+import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
+import Data.Text.Encoding.Error (lenientDecode)
+import Data.Text.Read qualified as TR
+import LLM.Chat.Client (Endpoint (..), redact)
+import LLM.Chat.Realtime.Event
+  ( ClientEvent
+  , ServerEvent
+  , decodeServerEvent
+  )
 import Network.HTTP.Types.URI (urlEncode)
+import Network.WebSockets qualified as WS
+import Wuss qualified as Wuss
+
+-- | Why a session could not be opened, used or read. No text in it contains the API key or the
+-- host of the endpoint.
+data RealtimeFailure
+  = -- | The base URL cannot give a WebSocket URL; nothing was connected.
+    RealtimeNotConfigured Text
+  | -- | The server refused the upgrade, with its HTTP status.
+    RealtimeRefused Int Text
+  | -- | The connection is closed, with the close code and reason (1006 when there was none).
+    RealtimeClosed Int Text
+  | -- | A frame that is binary, is not JSON, or does not match its @type@.
+    RealtimeBadFrame Text
+  | -- | Any other failure of the connection.
+    RealtimeConnectionFailed Text
+  deriving stock (Eq, Show)
+
+-- | An open session. Safe to share between threads.
+data Session = Session
+  { sessionConnection :: WS.Connection
+  , sessionSendLock :: MVar ()
+  , sessionClosed :: MVar Bool
+  , sessionRelease :: MVar ()
+  , sessionSecrets :: [Text]
+  }
+
+-- | Open a session on the endpoint for a model. The handshake carries
+-- @Authorization: Bearer \<key\>@ when the endpoint has a key, and every extra header of the
+-- endpoint; it carries no @OpenAI-Beta@ header. A failure is a 'Left', never an exception, except an
+-- asynchronous one.
+openRealtime :: Endpoint -> Text -> IO (Either RealtimeFailure Session)
+openRealtime endpoint model =
+  case realtimeUrl (endpointBaseUrl endpoint) model of
+    Left reason -> pure (Left (RealtimeNotConfigured reason))
+    Right url -> do
+      let (secure, host, port, path) = splitUrl url
+          secrets = filter (not . T.null) (maybe [] pure (endpointApiKey endpoint) <> [T.pack host])
+          headers =
+            [("Authorization", "Bearer " <> key) | Just key <- [endpointApiKey endpoint]]
+              <> endpointHeaders endpoint
+          wsHeaders = [(CI.mk (encodeUtf8 n), encodeUtf8 v) | (n, v) <- headers]
+          run
+            | secure = Wuss.runSecureClientWith host (fromIntegral port) path WS.defaultConnectionOptions wsHeaders
+            | otherwise = WS.runClientWith host port path WS.defaultConnectionOptions wsHeaders
+      ready <- newEmptyMVar
+      release <- newEmptyMVar
+      tid <- forkIO $ do
+        r <- try (run (\conn -> putMVar ready (Right conn) >> takeMVar release))
+        case r of
+          Left e -> () <$ tryPutMVar ready (Left (failureOf secrets e))
+          Right () -> pure ()
+      outcome <- takeMVar ready `onException` killThread tid
+      case outcome of
+        Left failure -> pure (Left failure)
+        Right conn -> do
+          lock <- newMVar ()
+          closed <- newMVar False
+          pure (Right (Session conn lock closed release secrets))
+
+-- | Close a session with a normal close frame. Safe to call more than once; later calls do nothing.
+closeRealtime :: Session -> IO ()
+closeRealtime session = do
+  first <- modifyMVar (sessionClosed session) (\closed -> pure (True, not closed))
+  if first
+    then
+      ( () <$ attempt (withMVar (sessionSendLock session) (\() -> WS.sendClose (sessionConnection session) ("" :: Text)))
+      )
+        `finally` putMVar (sessionRelease session) ()
+    else pure ()
+
+-- | Open a session, run the body, and close the session on every exit of the body, including an
+-- exception, which reaches the caller unchanged.
+withRealtime :: Endpoint -> Text -> (Session -> IO a) -> IO (Either RealtimeFailure a)
+withRealtime endpoint model body = mask $ \restore ->
+  openRealtime endpoint model >>= \case
+    Left failure -> pure (Left failure)
+    Right session -> (Right <$> restore (body session)) `finally` closeRealtime session
+
+-- | Send one event. Safe to call from several threads: the frames of two events do not interleave.
+sendEvent :: Session -> ClientEvent -> IO (Either RealtimeFailure ())
+sendEvent session event = sendEvents session [event]
+
+-- Send events one after the other under one hold of the send lock.
+sendEvents :: Session -> [ClientEvent] -> IO (Either RealtimeFailure ())
+sendEvents session events =
+  fmap (either (Left . failureOf (sessionSecrets session)) Right) . attempt $
+    withMVar (sessionSendLock session) $ \() ->
+      mapM_ (WS.sendTextData (sessionConnection session) . encode . toJSON) events
+
+-- | The next server event, in the order the server sent it. A frame that does not decode is a
+-- 'RealtimeBadFrame' and the session stays usable.
+receiveEvent :: Session -> IO (Either RealtimeFailure ServerEvent)
+receiveEvent session = do
+  r <- attempt (WS.receiveDataMessage (sessionConnection session))
+  pure $ case r of
+    Left e -> Left (failureOf secrets e)
+    Right (WS.Binary _) -> Left (RealtimeBadFrame "binary frame")
+    Right (WS.Text bytes _) ->
+      either (Left . RealtimeBadFrame . redact secrets) Right (decodeServerEvent bytes)
+  where
+    secrets = sessionSecrets session
+
+-- Run an action; an asynchronous exception is rethrown, any other becomes a 'Left'.
+attempt :: IO a -> IO (Either SomeException a)
+attempt action =
+  try action >>= \case
+    Left e | Just async <- fromException e -> throwIO (async :: SomeAsyncException)
+    r -> pure r
+
+failureOf :: [Text] -> SomeException -> RealtimeFailure
+failureOf secrets e
+  | Just (WS.CloseRequest code reason) <- fromException e =
+      RealtimeClosed (fromIntegral code) (clean (decodeUtf8With lenientDecode (LBS.toStrict reason)))
+  | Just WS.ConnectionClosed <- fromException e = RealtimeClosed 1006 "connection closed"
+  | Just (WS.ParseException _) <- fromException e = RealtimeBadFrame "malformed WebSocket frame"
+  | Just (WS.UnicodeException _) <- fromException e = RealtimeBadFrame "invalid UTF-8 in a frame"
+  | Just (WS.RequestRejected _ response) <- fromException e =
+      RealtimeRefused (WS.responseCode response) "the server refused the WebSocket upgrade"
+  | Just (_ :: WS.HandshakeException) <- fromException e =
+      RealtimeConnectionFailed "the WebSocket handshake failed"
+  | otherwise = RealtimeConnectionFailed (clean (T.pack (displayException e)))
+  where
+    clean = redact secrets
+
+-- Whether the URL is wss, its host, port and path with query.
+splitUrl :: Text -> (Bool, String, Int, String)
+splitUrl url = (secure, T.unpack host, port, T.unpack path)
+  where
+    (scheme, rest) = T.breakOn "://" url
+    secure = scheme == "wss"
+    (authority, path0) = T.breakOn "/" (T.drop 3 rest)
+    path = if T.null path0 then "/" else path0
+    (hostPart, portPart) = T.breakOnEnd ":" authority
+    (host, port) = case TR.decimal portPart of
+      Right (n, "") | not (T.null hostPart) -> (T.dropEnd 1 hostPart, n)
+      _ -> (authority, if secure then 443 else 80)
 
 -- | The WebSocket URL of a session, from the address of an endpoint and a
 -- model name. The scheme @http@ becomes @ws@ and @https@ becomes @wss@; @ws@
@@ -25,9 +204,9 @@ realtimeUrl address model =
       let remainder = T.drop 3 rest
       if T.null (T.dropWhile (== '/') remainder)
         then Left "the base URL has no host"
-        else Right (wsScheme <> "://" <> realtimePath remainder <> "?model=" <> encode model)
+        else Right (wsScheme <> "://" <> realtimePath remainder <> "?model=" <> percentEncode model)
   where
-    encode = TE.decodeUtf8 . urlEncode True . TE.encodeUtf8
+    percentEncode = decodeUtf8With lenientDecode . urlEncode True . encodeUtf8
 
 mapScheme :: Text -> Either Text Text
 mapScheme scheme = case scheme of

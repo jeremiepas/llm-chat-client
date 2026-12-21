@@ -1,7 +1,54 @@
 module LLM.Chat.RealtimeSpec (spec) where
 
-import LLM.Chat.Realtime (realtimeUrl)
+import Control.Concurrent (forkIO, killThread)
+import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
+import Control.Exception (Exception, SomeException, bracket, finally, fromException, throwIO, try)
+import Control.Monad (forever, void)
+import Data.Text qualified as T
+import LLM.Chat.Client (Endpoint (..), defaultEndpoint)
+import LLM.Chat.Realtime
+  ( RealtimeFailure (..)
+  , closeRealtime
+  , openRealtime
+  , realtimeUrl
+  , withRealtime
+  )
+import Network.Socket qualified as N
+import Network.WebSockets qualified as WS
 import Test.Hspec
+
+data BodyFailed = BodyFailed
+  deriving stock (Eq, Show)
+
+instance Exception BodyFailed
+
+-- A loopback WebSocket server that serves one connection with the handler, and the endpoint that
+-- points at it.
+withServer :: (WS.PendingConnection -> IO ()) -> (Endpoint -> IO a) -> IO a
+withServer handler act = bracket open N.close $ \sock -> do
+  port <- N.socketPort sock
+  tid <- forkIO . void . try @SomeException $ do
+    (conn, _) <- N.accept sock
+    (WS.makePendingConnection conn WS.defaultConnectionOptions >>= handler) `finally` N.close conn
+  act (defaultEndpoint ("http://127.0.0.1:" <> showText port) `withKey` "sk-test")
+    `finally` killThread tid
+  where
+    open = do
+      sock <- N.socket N.AF_INET N.Stream N.defaultProtocol
+      N.bind sock (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1)))
+      N.listen sock 1
+      pure sock
+    showText = T.pack . show
+    withKey e k = e {endpointApiKey = Just k, endpointHeaders = [("X-Trace", "1")]}
+
+-- A server that accepts the upgrade and reads until the connection ends, handing out what ended it.
+drainingServer :: MVar SomeException -> WS.PendingConnection -> IO ()
+drainingServer ended pc = do
+  conn <- WS.acceptRequest pc
+  r <- try (forever (WS.receiveDataMessage conn))
+  case r of
+    Left e -> putMVar ended e
+    Right () -> pure ()
 
 spec :: Spec
 spec = describe "LLM.Chat.Realtime" $ do
@@ -22,5 +69,44 @@ spec = describe "LLM.Chat.Realtime" $ do
       realtimeUrl "ftp://gw.example.org" "m" `shouldSatisfy` isLeft
     it "refuses a text that is not a URL" $
       realtimeUrl "gw.example.org" "m" `shouldSatisfy` isLeft
+  describe "openRealtime" $ do
+    it "A base URL with another scheme is refused without a connection" $ do
+      r <- openRealtime (defaultEndpoint "ftp://gw.example.org") "m"
+      case r of
+        Left (RealtimeNotConfigured _) -> pure ()
+        Left other -> expectationFailure ("unexpected failure: " <> show other)
+        Right _ -> expectationFailure "a session was opened"
+    it "The handshake carries the path, the model and the key" $ do
+      request <- newEmptyMVar
+      ended <- newEmptyMVar
+      let handler pc = putMVar request (WS.pendingRequest pc) >> drainingServer ended pc
+      withServer handler $ \endpoint -> do
+        r <- openRealtime endpoint "gpt-realtime"
+        either (expectationFailure . show) closeRealtime r
+      req <- takeMVar request
+      WS.requestPath req `shouldBe` "/v1/realtime?model=gpt-realtime"
+      lookup "Authorization" (WS.requestHeaders req) `shouldBe` Just "Bearer sk-test"
+      lookup "X-Trace" (WS.requestHeaders req) `shouldBe` Just "1"
+      lookup "OpenAI-Beta" (WS.requestHeaders req) `shouldBe` Nothing
+  describe "closeRealtime" $ do
+    it "does not fail when called twice" $ do
+      ended <- newEmptyMVar
+      withServer (drainingServer ended) $ \endpoint -> do
+        r <- openRealtime endpoint "m"
+        case r of
+          Left failure -> expectationFailure (show failure)
+          Right session -> do
+            closeRealtime session
+            closeRealtime session `shouldReturn` ()
+  describe "withRealtime" $ do
+    it "withRealtime closes the session when its body throws" $ do
+      ended <- newEmptyMVar
+      (result, e) <- withServer (drainingServer ended) $ \endpoint -> do
+        r <- try (withRealtime endpoint "m" (\_ -> throwIO BodyFailed :: IO ()))
+        (,) r <$> takeMVar ended
+      result `shouldBe` Left BodyFailed
+      case fromException e of
+        Just (WS.CloseRequest code _) -> code `shouldBe` 1000
+        _ -> expectationFailure ("not a close request: " <> show e)
   where
     isLeft = either (const True) (const False)
