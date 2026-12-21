@@ -6,7 +6,8 @@
 -- PCM16 at 16000 Hz in and gives PCM16 at 24000 Hz out (read the rates from @session.created@),
 -- has no server turn detection, and accepts only session update, append, commit, clear, item create
 -- (user text and function output), response create and cancel. The module is
--- pure: it has the eleven client events, the session configuration, and the server events, which
+-- pure: it has the eleven client events, the response configuration, a 'ToJSON' instance for the
+-- server events so that a facade can re-emit them, the session configuration, and the server events, which
 -- decode to a typed event or, for an unknown @type@, to 'ServerOther' holding the whole object.
 -- The sessions that send and receive them are in "LLM.Chat.Realtime".
 module LLM.Chat.Realtime.Event

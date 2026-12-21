@@ -7,7 +7,9 @@
 -- llama.cpp takes PCM16 at 16000 Hz in and gives PCM16 at 24000 Hz out (read the rates from the
 -- @session.created@ event), has no server turn detection (commit the audio yourself), and accepts
 -- only session update, append, commit, clear, item create (user text and function output),
--- response create and cancel. Failures are
+-- response create and cancel. Opening is bounded by the timeout of the endpoint, and closing waits
+-- at most one second for a stuck send. 'receiveRawFrame' and 'sendRawEvent' relay frames the library
+-- does not model. Failures are
 -- values, never exceptions (an asynchronous exception excepted), and none contains the API key or
 -- the host of the endpoint. The events are in "LLM.Chat.Realtime.Event".
 module LLM.Chat.Realtime
