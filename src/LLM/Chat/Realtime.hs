@@ -22,6 +22,8 @@ module LLM.Chat.Realtime
   , withRealtime
   , sendEvent
   , receiveEvent
+  , receiveRawFrame
+  , sendRawEvent
 
     -- * Voice-loop helpers
   , appendAudio
@@ -56,7 +58,8 @@ import Control.Exception
   , try
   , finally
   )
-import Data.Aeson (encode, toJSON)
+import Data.Aeson (Object, Value (..), encode, toJSON)
+import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
 import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Lazy qualified as LBS
@@ -183,6 +186,28 @@ receiveEvent session = do
       either (Left . RealtimeBadFrame . redact secrets) Right (decodeServerEvent bytes)
   where
     secrets = sessionSecrets session
+
+-- | The bytes of the next text frame, as the server sent them and without decoding, for a facade
+-- that forwards frames. A binary frame is a 'RealtimeBadFrame'; other failures are as for
+-- 'receiveEvent'.
+receiveRawFrame :: Session -> IO (Either RealtimeFailure LBS.ByteString)
+receiveRawFrame session = do
+  r <- attempt (WS.receiveDataMessage (sessionConnection session))
+  pure $ case r of
+    Left e -> Left (failureOf (sessionSecrets session) e)
+    Right (WS.Binary _) -> Left (RealtimeBadFrame "binary frame")
+    Right (WS.Text bytes _) -> Right bytes
+
+-- | Send a JSON object as it is, for a client event the library does not model, under the send
+-- lock. An object without a string @type@ is refused with a 'RealtimeBadFrame' and nothing is
+-- sent.
+sendRawEvent :: Session -> Object -> IO (Either RealtimeFailure ())
+sendRawEvent session event = case KM.lookup "type" event of
+  Just (String _) ->
+    fmap (either (Left . failureOf (sessionSecrets session)) Right) . attempt $
+      withMVar (sessionSendLock session) $ \() ->
+        WS.sendTextData (sessionConnection session) (encode (Object event))
+  _ -> pure (Left (RealtimeBadFrame "the event has no string type"))
 
 -- | Send raw audio bytes as @input_audio_buffer.append@, base64-encoded.
 appendAudio :: Session -> ByteString -> IO (Either RealtimeFailure ())
