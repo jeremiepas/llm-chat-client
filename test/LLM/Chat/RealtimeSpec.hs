@@ -3,7 +3,10 @@ module LLM.Chat.RealtimeSpec (spec) where
 import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar)
 import Control.Exception (Exception, SomeException, bracket, finally, fromException, throwIO, try)
-import Control.Monad (forever, void)
+import Control.Monad (forM, forM_, forever, replicateM, void)
+import Data.Aeson (Value (..), decode, encode, object, (.=))
+import Data.Aeson.KeyMap qualified as KM
+import Data.ByteString.Lazy qualified as LBS
 import Data.Text qualified as T
 import LLM.Chat.Client (Endpoint (..), defaultEndpoint)
 import LLM.Chat.Realtime
@@ -11,8 +14,11 @@ import LLM.Chat.Realtime
   , closeRealtime
   , openRealtime
   , realtimeUrl
+  , receiveEvent
+  , sendEvent
   , withRealtime
   )
+import LLM.Chat.Realtime.Event (ClientEvent (..), ServerEvent (..))
 import Network.Socket qualified as N
 import Network.WebSockets qualified as WS
 import Test.Hspec
@@ -108,5 +114,61 @@ spec = describe "LLM.Chat.Realtime" $ do
       case fromException e of
         Just (WS.CloseRequest code _) -> code `shouldBe` 1000
         _ -> expectationFailure ("not a close request: " <> show e)
+  describe "receiveEvent" $ do
+    it "Events arrive in the order the server sent them" $ do
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            mapM_
+              (WS.sendTextData conn)
+              [ "{\"type\":\"session.created\",\"event_id\":\"e1\",\"session\":{}}" :: LBS.ByteString
+              , delta "e2" "Bon"
+              , delta "e3" "jour"
+              ]
+            void (try @SomeException (forever (WS.receiveDataMessage conn)))
+      events <- withServer handler $ \endpoint ->
+        withRealtime endpoint "m" $ \session -> replicateM 3 (receiveEvent session)
+      events
+        `shouldBe` Right
+          [ Right (SessionCreated "e1" mempty)
+          , Right (OutputTextDelta "e2" "r1" "i1" 0 0 "Bon")
+          , Right (OutputTextDelta "e3" "r1" "i1" 0 0 "jour")
+          ]
+  describe "sendEvent" $ do
+    it "Concurrent sends do not interleave" $ do
+      frames <- newEmptyMVar
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            msgs <- replicateM 1000 (WS.receiveData conn)
+            putMVar frames (msgs :: [LBS.ByteString])
+      msgs <- withServer handler $ \endpoint -> do
+        r <- withRealtime endpoint "m" $ \session -> do
+          dones <- forM [1 .. 10 :: Int] $ \t -> do
+            done <- newEmptyMVar
+            _ <- forkIO $ do
+              forM_ [1 .. 100 :: Int] $ \n ->
+                sendEvent session (InputAudioBufferAppend Nothing (T.pack (show t <> "-" <> show n)))
+                  >>= either (expectationFailure . show) pure
+              putMVar done ()
+            pure done
+          mapM_ takeMVar dones
+          takeMVar frames
+        either (\f -> expectationFailure (show f) >> pure []) pure r
+      length msgs `shouldBe` 1000
+      forM_ msgs $ \m ->
+        case decode m of
+          Just (Object o) -> KM.lookup "type" o `shouldBe` Just (String "input_audio_buffer.append")
+          _ -> expectationFailure ("not a JSON object: " <> show m)
   where
-    isLeft = either (const True) (const False)
+    delta eid d =
+      encode
+        ( object
+            [ "type" .= ("response.output_text.delta" :: T.Text)
+            , "event_id" .= (eid :: T.Text)
+            , "response_id" .= ("r1" :: T.Text)
+            , "item_id" .= ("i1" :: T.Text)
+            , "output_index" .= (0 :: Int)
+            , "content_index" .= (0 :: Int)
+            , "delta" .= (d :: T.Text)
+            ]
+        )
+    isLeft =either (const True) (const False)
