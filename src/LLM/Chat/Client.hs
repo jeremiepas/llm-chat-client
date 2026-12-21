@@ -18,6 +18,11 @@ module LLM.Chat.Client
   , newClient
   , chatCompletionsUrl
   , embeddingsUrl
+  , systemoneUrl
+  , transcriptionsUrl
+  , rootUrl
+  , ttsUrl
+  , routerUrl
     -- * One request
   , HttpAnswer (..)
   , EndpointFailure (..)
@@ -33,6 +38,7 @@ module LLM.Chat.Client
 
 import Data.Aeson (eitherDecode)
 import Data.ByteString.Lazy qualified as LBS
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
 import LLM.Chat (ModelRequest, Reply, errorMessage, parseReply, scrubAddresses)
@@ -55,6 +61,34 @@ chatCompletionsUrl address = joinPath "chat/completions" address
 -- address that already ends with @\/v1@ is not given it twice.
 embeddingsUrl :: Text -> Text
 embeddingsUrl address = joinPath "embeddings" address
+
+-- | Where a decision is asked for (@\/v1\/systemone@), from the address of an endpoint. An address
+-- that already ends with @\/v1@ is not given it twice.
+systemoneUrl :: Text -> Text
+systemoneUrl address = joinPath "systemone" address
+
+-- | Where a transcription is asked for (@\/v1\/audio\/transcriptions@), from the address of an
+-- endpoint. An address that already ends with @\/v1@ is not given it twice.
+transcriptionsUrl :: Text -> Text
+transcriptionsUrl address = joinPath "audio/transcriptions" address
+
+-- | The address of an endpoint without its trailing slashes and without one trailing @\/v1@: the
+-- root of a llama.cpp server, which serves @\/tts@ and @\/models@ there.
+rootUrl :: Text -> Text
+rootUrl address = fromMaybe base (T.stripSuffix "/v1" base)
+  where
+    base = T.dropWhileEnd (== '/') (T.strip address)
+
+-- | Where speech is asked for (@\/tts@, at the root of the server), from the address of an endpoint.
+ttsUrl :: Text -> Text
+ttsUrl address = rootUrl address <> "/tts"
+
+-- | A router address at the root of the server: @routerUrl \"\"@ is @\/models@ and
+-- @routerUrl \"load\"@ is @\/models\/load@.
+routerUrl :: Text -> Text -> Text
+routerUrl action address
+  | T.null action = rootUrl address <> "/models"
+  | otherwise = rootUrl address <> "/models/" <> action
 
 joinPath :: Text -> Text -> Text
 joinPath suffix address
