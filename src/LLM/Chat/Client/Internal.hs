@@ -10,11 +10,15 @@ module LLM.Chat.Client.Internal
   , CallFailure (..)
   , callPromptTooLarge
   , postWith
+  , CallBody (..)
+  , callText
+  , callBinary
   , redact
   , endpointSecrets
   ) where
 
 import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
+import Data.Aeson (eitherDecode)
 import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.List qualified as List
@@ -23,7 +27,7 @@ import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
-import LLM.Chat (Rejection)
+import LLM.Chat (Rejection (..), classifyRejection, errorMessage, scrubAddresses)
 import Network.HTTP.Client
   ( HttpException (..)
   , HttpExceptionContent (..)
@@ -37,8 +41,9 @@ import Network.HTTP.Client
   , parseRequest
   , responseTimeoutMicro
   )
+import Network.HTTP.Client.MultipartFormData (Part, formDataBody)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
-import Network.HTTP.Types (hAuthorization, hContentType, hUserAgent, statusCode)
+import Network.HTTP.Types (Method, hAuthorization, hContentType, hUserAgent, statusCode)
 
 -- | Where requests go and how they are authenticated.
 data Endpoint
@@ -240,3 +245,103 @@ describeFailure timeoutSeconds = \case
     InternalException _ -> "the connection to the endpoint failed"
     ProxyConnectException _ _ _ -> "the proxy in front of the endpoint refused the connection"
     _ -> "the request to the endpoint failed"
+
+-- | The body of a voice call.
+data CallBody
+  = -- | No body, for a @GET@.
+    NoBody
+  | -- | A JSON body.
+    JsonBody LBS.ByteString
+  | -- | A @multipart\/form-data@ body.
+    FormBody [Part]
+
+-- | Send one request and read a text answer: on success the body is redacted like every other
+-- body of this library; on any other status the failure is typed and holds only redacted text.
+callText ::
+  Client -> (Text -> Text) -> Method -> CallBody -> IO (Either CallFailure HttpAnswer)
+callText = callWith False
+
+-- | Like 'callText', but a successful body is returned untouched, since audio must not be decoded
+-- as text to be redacted. The text of a failure is still redacted.
+callBinary ::
+  Client -> (Text -> Text) -> Method -> CallBody -> IO (Either CallFailure HttpAnswer)
+callBinary = callWith True
+
+callWith ::
+  Bool ->
+  Client ->
+  (Text -> Text) ->
+  Method ->
+  CallBody ->
+  IO (Either CallFailure HttpAnswer)
+callWith binary client pathOf verb body =
+  case parseRequest (T.unpack (pathOf (endpointBaseUrl endpoint))) :: Maybe Request of
+    Nothing -> pure (Left (CallEndpoint (EndpointNotConfigured "the endpoint address is not a URL")))
+    Just base -> do
+      let plain =
+            base
+              { method = verb
+              , requestHeaders =
+                  [(hUserAgent, "llm-chat-client")]
+                    <> [(hContentType, "application/json") | JsonBody _ <- [body]]
+                    <> [(CI.mk (encodeUtf8 name), encodeUtf8 value) | (name, value) <- endpointHeaders endpoint]
+                    <> [(hAuthorization, "Bearer " <> encodeUtf8 key) | Just key <- [apiKey]]
+              }
+      request <- case body of
+        NoBody -> pure plain
+        JsonBody bytes -> pure plain {requestBody = RequestBodyLBS bytes}
+        FormBody parts -> formDataBody parts plain
+      answered <-
+        try (try (httpLbs request (clientManager client)))
+          :: IO (Either SomeException (Either HttpException (Response LBS.ByteString)))
+      -- An exception thrown at this thread from outside goes on; any other one says nothing
+      -- that may be shown.
+      case answered of
+        Left err | Just asynchronous <- fromException err -> throwIO (asynchronous :: SomeAsyncException)
+        _ -> pure ()
+      pure $ case answered of
+        Left _ -> Left (CallEndpoint (EndpointDown "the request to the endpoint failed"))
+        Right (Left err) ->
+          Left (CallEndpoint (EndpointDown (describeFailure (endpointTimeoutSeconds endpoint) err)))
+        Right (Right response) ->
+          let status = statusCode (responseStatus response)
+              headers =
+                [ (T.toLower (lenient (CI.original header)), redact secrets (lenient value))
+                | (header, value) <- responseHeaders response
+                ]
+              raw = responseBody response
+           in if status >= 200 && status < 300
+                then
+                  Right
+                    HttpAnswer
+                      { answerStatus = status
+                      , answerHeaders = headers
+                      , answerBody =
+                          if binary
+                            then raw
+                            else LBS.fromStrict (encodeUtf8 (redact secrets (lenient (LBS.toStrict raw))))
+                      }
+                else Left (refusal secrets status raw)
+  where
+    endpoint = clientEndpoint client
+    secrets = endpointSecrets endpoint
+    apiKey = case endpointApiKey endpoint of
+      Just key | not (T.null key) -> Just key
+      _ -> Nothing
+    lenient = decodeUtf8With lenientDecode
+
+-- | The typed failure of an answer that is not a success.
+refusal :: [Text] -> Int -> LBS.ByteString -> CallFailure
+refusal secrets status raw =
+  case callPromptTooLarge message of
+    Just (tokens, batch) -> CallPromptTooLarge tokens batch
+    Nothing -> case classifyRejection status message of
+      RejectedCredentials -> CallRefused status RejectedCredentials "the endpoint refused the credentials"
+      rejection -> CallRefused status rejection message
+  where
+    text = redact secrets (decodeUtf8With lenientDecode (LBS.toStrict raw))
+    message =
+      scrubAddresses $
+        case eitherDecode (LBS.fromStrict (encodeUtf8 text)) of
+          Right value -> errorMessage value
+          Left _ -> T.take 300 text
