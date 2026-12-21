@@ -1,6 +1,6 @@
 module LLM.Chat.RealtimeEventSpec (spec) where
 
-import Data.Aeson (Object, Result (..), Value (..), fromJSON, object, toJSON, (.=))
+import Data.Aeson (Object, Result (..), Value (..), decode, encode, fromJSON, object, toJSON, (.=))
 import Data.Aeson.Key qualified as Key
 import Data.Aeson.KeyMap qualified as KM
 import Data.Text (Text)
@@ -71,6 +71,44 @@ typeField :: ClientEvent -> Maybe Value
 typeField ev = case toJSON ev of
   Object o -> KM.lookup "type" o
   _ -> Nothing
+
+genServerEvent :: Gen ServerEvent
+genServerEvent = do
+  e <- genText
+  r <- genText
+  i <- genText
+  o <- arbitrary
+  c <- arbitrary
+  d <- genText
+  obj <- genObject
+  oneof
+    [ pure (SessionCreated e obj)
+    , pure (SessionUpdated e obj)
+    , ServerErrorEvent e <$> (ServerError <$> genText <*> maybeOf genText <*> genText <*> maybeOf genText <*> maybeOf genText)
+    , pure (SpeechStarted e o i)
+    , pure (SpeechStopped e o i)
+    , AudioBufferCommitted e i <$> maybeOf genText
+    , pure (AudioBufferCleared e)
+    , TranscriptionDelta e i <$> maybeOf arbitrary <*> maybeOf genText
+    , pure (TranscriptionCompleted e i c d)
+    , pure (ResponseCreated e obj)
+    , pure (ResponseDone e obj)
+    , pure (OutputAudioDelta e r i o c d)
+    , pure (OutputAudioDone e r i o c)
+    , pure (OutputAudioTranscriptDelta e r i o c d)
+    , pure (OutputAudioTranscriptDone e r i o c d)
+    , pure (OutputTextDelta e r i o c d)
+    , pure (OutputTextDone e r i o c d)
+    , pure (FunctionCallArgumentsDelta e r i o d d)
+    , pure (FunctionCallArgumentsDone e r i o d i d)
+    , RateLimitsUpdated e <$> listOf genObject
+    , do
+        suffix <- T.pack <$> listOf1 (elements ['a' .. 'z'])
+        let ty = "x." <> suffix
+        pure (ServerOther ty (KM.insert "type" (String ty) obj))
+    ]
+  where
+    maybeOf g = oneof [pure Nothing, Just <$> g]
 
 spec :: Spec
 spec = describe "LLM.Chat.Realtime.Event" $ do
@@ -195,6 +233,18 @@ spec = describe "LLM.Chat.Realtime.Event" $ do
 
     it "refuses a frame that is not a JSON object" $
       decodeServerEvent "[1]" `shouldSatisfy` either (const True) (const False)
+
+  describe "ToJSON ServerEvent" $ do
+    it "Every server event survives an encoding and a decoding" $
+      property $
+        forAll genServerEvent $ \event -> decodeServerEvent (encode (toJSON event)) === Right event
+    it "An unknown event is re-emitted unchanged" $ do
+      let frame = "{\"type\":\"conversation.item.added\",\"event_id\":\"e7\",\"item\":{\"id\":\"i1\"}}"
+      case decodeServerEvent frame of
+        Right event@(ServerOther _ o) -> do
+          toJSON event `shouldBe` Object o
+          decode frame `shouldBe` Just (toJSON event)
+        other -> expectationFailure (show other)
 
   describe "session configuration" $ do
     it "encodes server VAD and PCM audio, without instructions" $ do
