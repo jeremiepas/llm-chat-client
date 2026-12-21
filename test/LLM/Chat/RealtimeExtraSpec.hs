@@ -17,7 +17,7 @@ import LLM.Chat.RealtimeSpec (withServer)
 import Network.Socket qualified as N
 import Network.Socket.ByteString (recv)
 import Data.ByteString qualified as BS
-import Control.Concurrent (forkIO)
+import Control.Concurrent (forkIO, threadDelay)
 import GHC.Clock (getMonotonicTime)
 import Network.WebSockets qualified as WS
 import Test.Hspec
@@ -42,6 +42,7 @@ spec = do
   responses
   rawFrames
   handshake
+  closing
 
 responses :: Spec
 responses = describe "response configuration" $ do
@@ -109,3 +110,20 @@ handshake = describe "openRealtime timeout" $
     N.close sock
   where
     realtimeOf = either Left (const (Right ()))
+
+closing :: Spec
+closing = describe "closeRealtime" $
+  it "Closing does not wait for a stuck send" $ do
+    stuck <- newEmptyMVar
+    result <- newEmptyMVar
+    let handler pc = WS.acceptRequest pc >>= \_ -> takeMVar stuck
+    withServer handler $ \endpoint -> do
+      Right session <- openRealtime endpoint "m"
+      _ <- forkIO $ do
+        let loop = appendAudio session (BS.replicate 65536 0) >>= either (putMVar result) (const loop)
+        loop
+      threadDelay 500000
+      timeout 3000000 (closeRealtime session) `shouldReturn` Just ()
+      blocked <- timeout 3000000 (takeMVar result)
+      blocked `shouldSatisfy` (/= Nothing)
+      putMVar stuck ()

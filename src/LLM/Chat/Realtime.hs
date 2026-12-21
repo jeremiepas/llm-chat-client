@@ -36,7 +36,7 @@ module LLM.Chat.Realtime
   , answerFunctionCall
   ) where
 
-import Control.Concurrent (forkIOWithUnmask, killThread)
+import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar
   ( MVar
   , modifyMVar
@@ -59,6 +59,7 @@ import Control.Exception
   , finally
   )
 import System.Timeout (timeout)
+import Control.Monad (void)
 import Data.Aeson (Object, Value (..), encode, toJSON)
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
@@ -105,6 +106,7 @@ data Session = Session
   , sessionClosed :: MVar Bool
   , sessionRelease :: MVar ()
   , sessionSecrets :: [Text]
+  , sessionTransport :: ThreadId
   }
 
 -- | Open a session on the endpoint for a model. The handshake carries
@@ -149,17 +151,23 @@ openRealtime endpoint model =
           Just (Right conn) -> do
             lock <- newMVar ()
             closed <- newMVar False
-            pure (Right (Session conn lock closed release secrets))
+            pure (Right (Session conn lock closed release secrets tid))
 
--- | Close a session with a normal close frame. Safe to call more than once; later calls do nothing.
+-- | Close a session with a normal close frame. It waits at most one second for the send lock, so a
+-- stuck send does not hold it, and it always releases the transport, which closes the socket. Safe to
+-- call more than once; later calls do nothing.
 closeRealtime :: Session -> IO ()
 closeRealtime session = do
   first <- modifyMVar (sessionClosed session) (\closed -> pure (True, not closed))
   if first
-    then
-      ( () <$ attempt (withMVar (sessionSendLock session) (\() -> WS.sendClose (sessionConnection session) ("" :: Text)))
-      )
+    then do
+      sent <- attempt (timeout 1000000 (withMVar (sessionSendLock session) (\() -> WS.sendClose (sessionConnection session) ("" :: Text))))
         `finally` putMVar (sessionRelease session) ()
+      -- A send that holds the lock and does not return keeps the socket from closing under it:
+      -- the transport thread is stopped, which closes the socket and fails that send.
+      case sent of
+        Right (Just ()) -> pure ()
+        _ -> void (forkIO (killThread (sessionTransport session)))
     else pure ()
 
 -- | Open a session, run the body, and close the session on every exit of the body, including an
