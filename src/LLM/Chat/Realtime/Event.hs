@@ -17,6 +17,9 @@ module LLM.Chat.Realtime.Event
   , SessionConfig (..)
   , AudioFormat (..)
   , MaxOutputTokens (..)
+  , ResponseConfig (..)
+  , defaultResponseConfig
+  , responseObject
   , TurnDetection (..)
   , InputTranscription (..)
   , FunctionTool (..)
@@ -166,6 +169,39 @@ instance ToJSON MaxOutputTokens where
   toJSON = \case
     MaxOutputTokens n -> toJSON n
     MaxOutputTokensInf -> String "inf"
+
+-- | The overrides of one @response.create@, written as its @response@ object. A field left unset
+-- is not written.
+data ResponseConfig = ResponseConfig
+  { responseOutputModalities :: Maybe [Text]
+  -- ^ The @output_modalities@ of this response.
+  , responseMaxOutputTokens :: Maybe MaxOutputTokens
+  -- ^ The limit on the tokens of this response.
+  , responseInstructions :: Maybe Text
+  -- ^ The instructions of this response.
+  , responseToolChoice :: Maybe ToolChoice
+  -- ^ How the model picks a tool for this response.
+  , responseExtra :: Object
+  -- ^ A free object merged last; its keys win over the typed fields.
+  }
+  deriving stock (Eq, Show)
+
+-- | A response configuration with every field unset.
+defaultResponseConfig :: ResponseConfig
+defaultResponseConfig = ResponseConfig Nothing Nothing Nothing Nothing KM.empty
+
+-- | The @response@ object of a configuration, with 'responseExtra' merged last so its keys win.
+responseObject :: ResponseConfig -> Object
+responseObject c =
+  KM.union (responseExtra c) $
+    KM.fromList
+      ( catMaybes
+          [ opt "output_modalities" (responseOutputModalities c)
+          , opt "max_output_tokens" (responseMaxOutputTokens c)
+          , opt "instructions" (responseInstructions c)
+          , opt "tool_choice" (responseToolChoice c)
+          ]
+      )
 
 -- | The turn detection of the input audio.
 data TurnDetection

@@ -1,4 +1,4 @@
-module LLM.Chat.RealtimeSpec (spec) where
+module LLM.Chat.RealtimeSpec (spec, withServer, drainingServer) where
 
 import Control.Concurrent (forkIO, killThread)
 import Control.Concurrent.MVar (MVar, newEmptyMVar, putMVar, takeMVar, tryTakeMVar)

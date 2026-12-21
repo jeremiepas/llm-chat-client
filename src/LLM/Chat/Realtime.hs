@@ -29,6 +29,7 @@ module LLM.Chat.Realtime
   , commitAudio
   , clearAudio
   , requestResponse
+  , requestResponseWith
   , cancelResponse
   , answerFunctionCall
   ) where
@@ -69,8 +70,10 @@ import LLM.Chat.Client (Endpoint (..), endpointSecrets, redact)
 import LLM.Chat.Realtime.Event
   ( ClientEvent (..)
   , ConversationItem (..)
+  , ResponseConfig
   , ServerEvent (..)
   , decodeServerEvent
+  , responseObject
   )
 import Network.HTTP.Types.URI (urlEncode)
 import Network.WebSockets qualified as WS
@@ -204,6 +207,11 @@ clearAudio session = sendEvent session (InputAudioBufferClear Nothing)
 -- | Send @response.create@ with no overrides.
 requestResponse :: Session -> IO (Either RealtimeFailure ())
 requestResponse session = sendEvent session (ResponseCreate Nothing Nothing)
+
+-- | Send @response.create@ with the overrides of a 'ResponseConfig' as its @response@ object.
+requestResponseWith :: Session -> ResponseConfig -> IO (Either RealtimeFailure ())
+requestResponseWith session config =
+  sendEvent session (ResponseCreate Nothing (Just (responseObject config)))
 
 -- | Send @response.cancel@ for the response in progress.
 cancelResponse :: Session -> IO (Either RealtimeFailure ())

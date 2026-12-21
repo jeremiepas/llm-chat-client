@@ -4,6 +4,7 @@ import qualified LLM.Chat.ClientSpec as ClientSpec
 import qualified LLM.Chat.EmbeddingCacheSpec as EmbeddingCacheSpec
 import qualified LLM.Chat.EmbeddingSpec as EmbeddingSpec
 import qualified LLM.Chat.RealtimeEventSpec as RealtimeEventSpec
+import qualified LLM.Chat.RealtimeExtraSpec as RealtimeExtraSpec
 import qualified LLM.Chat.RealtimeSpec as RealtimeSpec
 import qualified LLM.Chat.RejectionSpec as RejectionSpec
 import qualified LLM.Chat.ReplySpec as ReplySpec
@@ -32,3 +33,4 @@ main = hspec $ do
   SpeechSpec.spec
   TranscriptionSpec.spec
   VoiceCallSpec.spec
+  RealtimeExtraSpec.spec

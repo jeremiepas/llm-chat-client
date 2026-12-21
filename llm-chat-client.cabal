@@ -86,6 +86,7 @@ test-suite spec
                     LLM.Chat.RouterSpec
                     LLM.Chat.SpeechSpec
                     LLM.Chat.RealtimeEventSpec
+                    LLM.Chat.RealtimeExtraSpec
                     LLM.Chat.RealtimeSpec
                     LLM.Chat.ReplySpec
                     LLM.Chat.RequestSpec
