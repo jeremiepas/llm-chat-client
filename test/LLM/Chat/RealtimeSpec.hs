@@ -12,6 +12,7 @@ import Data.Text qualified as T
 import LLM.Chat.Client (Endpoint (..), defaultEndpoint)
 import LLM.Chat.Realtime
   ( RealtimeFailure (..)
+  , answerFunctionCall
   , appendAudio
   , audioDeltaBytes
   , closeRealtime
@@ -251,6 +252,45 @@ spec = describe "LLM.Chat.Realtime" $ do
       case r of
         Right (Right (), Right ev) -> audioDeltaBytes ev `shouldBe` Just (BS.pack [0, 1, 2, 255])
         other -> expectationFailure ("unexpected: " <> show other)
+    it "A function call is answered in one piece" $ do
+      frames <- newEmptyMVar
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            msgs <- replicateM 240 (WS.receiveData conn)
+            putMVar frames (msgs :: [LBS.ByteString])
+      msgs <- withServer handler $ \endpoint -> do
+        r <- withRealtime endpoint "m" $ \session -> do
+          done <- newEmptyMVar
+          _ <- forkIO $ do
+            forM_ [1 .. 200 :: Int] $ \_ ->
+              appendAudio session (BS.pack [1, 2, 3]) >>= either (expectationFailure . show) pure
+            putMVar done ()
+          forM_ [1 .. 20 :: Int] $ \_ ->
+            answerFunctionCall session "c1" "14:05" >>= either (expectationFailure . show) pure
+          takeMVar done
+          takeMVar frames
+        either (\f -> expectationFailure (show f) >> pure []) pure r
+      let typeOf m = case decode m of
+            Just (Object o) -> KM.lookup "type" o
+            _ -> Nothing
+          itemOf m = case decode m of
+            Just (Object o) -> KM.lookup "item" o
+            _ -> Nothing
+          creates = filter ((== Just (String "conversation.item.create")) . typeOf) msgs
+      length creates `shouldBe` 20
+      forM_ (zip msgs (drop 1 msgs)) $ \(m, next) ->
+        if typeOf m == Just (String "conversation.item.create")
+          then do
+            itemOf m
+              `shouldBe` Just
+                ( object
+                    [ "type" .= ("function_call_output" :: T.Text)
+                    , "call_id" .= ("c1" :: T.Text)
+                    , "output" .= ("14:05" :: T.Text)
+                    ]
+                )
+            typeOf next `shouldBe` Just (String "response.create")
+          else pure ()
     it "audioDeltaBytes gives Nothing for a text delta" $
       audioDeltaBytes (OutputTextDelta "e" "r" "i" 0 0 "AAEC/w==") `shouldBe` Nothing
     it "audioDeltaBytes gives Nothing for base64 that does not decode" $

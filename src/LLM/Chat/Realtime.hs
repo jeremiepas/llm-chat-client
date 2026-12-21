@@ -20,6 +20,7 @@ module LLM.Chat.Realtime
   , clearAudio
   , requestResponse
   , cancelResponse
+  , answerFunctionCall
   ) where
 
 import Control.Concurrent (forkIO, killThread)
@@ -57,6 +58,7 @@ import Data.Text.Read qualified as TR
 import LLM.Chat.Client (Endpoint (..), redact)
 import LLM.Chat.Realtime.Event
   ( ClientEvent (..)
+  , ConversationItem (..)
   , ServerEvent (..)
   , decodeServerEvent
   )
@@ -191,6 +193,17 @@ requestResponse session = sendEvent session (ResponseCreate Nothing Nothing)
 -- | Send @response.cancel@ for the response in progress.
 cancelResponse :: Session -> IO (Either RealtimeFailure ())
 cancelResponse session = sendEvent session (ResponseCancel Nothing Nothing)
+
+-- | Answer a function call: send @conversation.item.create@ holding a @function_call_output@ for the
+-- call id with the output text, then @response.create@. Both frames go out under one hold of the
+-- send lock, so no event of another thread comes between them.
+answerFunctionCall :: Session -> Text -> Text -> IO (Either RealtimeFailure ())
+answerFunctionCall session callId output =
+  sendEvents
+    session
+    [ ConversationItemCreate Nothing Nothing (FunctionCallOutput callId output)
+    , ResponseCreate Nothing Nothing
+    ]
 
 -- Run an action; an asynchronous exception is rethrown, any other becomes a 'Left'.
 attempt :: IO a -> IO (Either SomeException a)
