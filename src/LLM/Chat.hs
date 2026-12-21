@@ -3,7 +3,9 @@
 -- The module holds the pure part of the protocol: messages, tools, sampling
 -- fields, request bodies, replies with the model name and token usage, and
 -- the rejection categories an endpoint can produce. It can be used without a
--- network; the transport lives in "LLM.Chat.Client".
+-- network; the transport lives in "LLM.Chat.Client". The Realtime API, a
+-- WebSocket session for voice and live text, is not part of this module: see
+-- @LLM.Chat.Realtime@ and @LLM.Chat.Realtime.Event@.
 --
 -- @
 -- let request =

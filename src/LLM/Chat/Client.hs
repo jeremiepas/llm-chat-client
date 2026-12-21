@@ -5,6 +5,11 @@
 -- the API key and for the parts of the endpoint address and those values are
 -- replaced before they are returned. A connection failure is described by
 -- its kind, never by the text of the exception, which can name the host.
+--
+-- An 'Endpoint' is also what the Realtime client (@LLM.Chat.Realtime@) opens
+-- a WebSocket session on: it derives the @ws@ or @wss@ address from the same
+-- base address, sends the same key and extra headers, and gives a failure
+-- that holds neither the key nor the host.
 module LLM.Chat.Client
   ( -- * Endpoints
     Endpoint (..)
@@ -98,7 +103,8 @@ newClient endpoint = do
   pure MkClient {clientManager = manager, clientEndpoint = endpoint}
 
 -- | Where a chat completion is asked for, from the address of an endpoint.
--- An address that already ends with @\/v1@ is not given it twice.
+-- An address that already ends with @\/v1@ is not given it twice. The
+-- Realtime client follows the same rule for @\/v1\/realtime@.
 chatCompletionsUrl :: Text -> Text
 chatCompletionsUrl address = joinPath "chat/completions" address
 
