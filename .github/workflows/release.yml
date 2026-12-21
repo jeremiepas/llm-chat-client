@@ -109,11 +109,36 @@ jobs:
           devenv shell -- cabal --config-file="${config}" upload --token="${HACKAGE_TOKEN}" "${sdist}"
           devenv shell -- cabal --config-file="${config}" upload --token="${HACKAGE_TOKEN}" --documentation "${docs}"
 
+      # The status of the badge hackage.avionix in the README (a shields.io endpoint read from the
+      # branch `badges`): this version is a candidate on hackage.avionix.space.
+      - name: Badge hackage.avionix (candidate)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HACKAGE_TOKEN: ${{ secrets.HACKAGE_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if [ -z "${HACKAGE_TOKEN}" ]; then exit 0; fi
+          jq -n --arg v "${VERSION}" '{schemaVersion: 1, label: "hackage.avionix", message: ($v + " candidate"), color: "orange"}' > hackage-avionix.json
+          dir="${RUNNER_TEMP}/badges"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "${remote}" badges >/dev/null; then
+            git clone -q --depth 1 --branch badges "${remote}" "${dir}"
+          else
+            git init -q -b badges "${dir}"
+            git -C "${dir}" remote add origin "${remote}"
+          fi
+          mv hackage-avionix.json "${dir}/"
+          git -C "${dir}" add hackage-avionix.json
+          git -C "${dir}" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com'             commit -q -m "badge: hackage.avionix ${VERSION}" || exit 0
+          git -C "${dir}" push -q origin badges
+
   publish:
     name: Publish on Hackage
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: hackage
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -155,3 +180,23 @@ jobs:
           printf 'remote-repo: hackage.avionix.space:https://hackage.avionix.space/\nremote-repo-cache: %s/cabal-hackage-avionix-cache\n' "${RUNNER_TEMP}" > "${config}"
           devenv shell -- cabal --config-file="${config}" upload --publish --token="${HACKAGE_TOKEN}" "dist-release/${name}-${VERSION}.tar.gz"
           devenv shell -- cabal --config-file="${config}" upload --publish --token="${HACKAGE_TOKEN}" --documentation "dist-release/${name}-${VERSION}-docs.tar.gz"
+
+      # The badge hackage.avionix of the README now says this version is published.
+      - name: Badge hackage.avionix (published)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          jq -n --arg v "${VERSION}" '{schemaVersion: 1, label: "hackage.avionix", message: $v, color: "blue"}' > hackage-avionix.json
+          dir="${RUNNER_TEMP}/badges"
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "${remote}" badges >/dev/null; then
+            git clone -q --depth 1 --branch badges "${remote}" "${dir}"
+          else
+            git init -q -b badges "${dir}"
+            git -C "${dir}" remote add origin "${remote}"
+          fi
+          mv hackage-avionix.json "${dir}/"
+          git -C "${dir}" add hackage-avionix.json
+          git -C "${dir}" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com'             commit -q -m "badge: hackage.avionix ${VERSION}" || exit 0
+          git -C "${dir}" push -q origin badges
