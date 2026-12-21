@@ -36,13 +36,22 @@ module LLM.Chat.Client
     -- * Voice calls
   , decide
   , synthesizeSpeech
+  , SpeechStream
+  , withSpeechStream
+  , speechStreamFormat
+  , readSpeechChunk
+  , streamSpeech
     -- * Redaction
   , redact
   , endpointSecrets
   ) where
 
 import Data.Aeson (eitherDecode)
+import Control.Exception (try)
 import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Network.HTTP.Client (HttpException)
 import Data.ByteString.Lazy qualified as LBS
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -51,7 +60,8 @@ import LLM.Chat (ModelRequest, Reply, errorMessage, parseReply, scrubAddresses)
 import LLM.Chat qualified as Chat
 import LLM.Chat.Decision (DecisionReply, DecisionRequest, decisionRequestBody, parseDecisionReply)
 import LLM.Chat.Speech
-  ( SampleFormat
+  ( SampleEncoding (..)
+  , SampleFormat (..)
   , SpeechAudio (..)
   , SpeechRequest
   , sampleFormatFromContentType
@@ -158,6 +168,88 @@ synthesizeSpeech client request = do
     (format, samples) <-
       either (Left . CallBadAnswer) Right (speechFormatOf (lookup "content-type" (answerHeaders answer)) (LBS.toStrict (answerBody answer)))
     pure (SpeechAudio format samples)
+
+-- | A speech answer being read: its format, known before the first read, and the rest of the body.
+-- It is valid only inside 'withSpeechStream'.
+data SpeechStream = SpeechStream
+  { streamFormat :: SampleFormat
+  , streamRead :: IO ByteString
+  , streamPending :: IORef ByteString
+  }
+
+-- | Ask for speech and read the answer as it arrives. The action gets the stream, or the failure;
+-- the format is read from the @Content-Type@ or the WAV header before it gets the stream. The
+-- response is closed when the action ends, whether it returns or throws.
+withSpeechStream ::
+  Client -> SpeechRequest -> (Either CallFailure SpeechStream -> IO a) -> IO a
+withSpeechStream client request act =
+  withCallResponse client ttsUrl "POST" (JsonBody (speechRequestBody request)) $ \case
+    Left failure -> act (Left failure)
+    Right (headers, readBody) -> do
+      opened <- openStream (lookup "content-type" headers) readBody
+      case opened of
+        Left reason -> act (Left (CallBadAnswer reason))
+        Right (format, first) -> do
+          pending <- newIORef first
+          act (Right (SpeechStream format readBody pending))
+
+-- | Read the format, and the bytes after a WAV header, from the start of the body.
+openStream :: Maybe Text -> IO ByteString -> IO (Either Text (SampleFormat, ByteString))
+openStream contentType readBody = case contentType of
+  Just value
+    | isWav value -> gather BS.empty
+    | Just format <- sampleFormatFromContentType value -> pure (Right (format, BS.empty))
+  _ -> pure (Left "the speech answer has a content type that is not audio/wav or readable audio/pcm")
+  where
+    isWav value = any (`T.isPrefixOf` T.toLower (T.strip value)) ["audio/wav", "audio/x-wav", "audio/wave"]
+    gather buffer = do
+      more <- readBody
+      let buffered = buffer <> more
+      case stripWavHeader buffered of
+        Right found -> pure (Right found)
+        Left reason
+          | BS.null more || BS.length buffered > 65536 -> pure (Left reason)
+          | otherwise -> gather buffered
+
+-- | The format of the samples of a stream.
+speechStreamFormat :: SpeechStream -> SampleFormat
+speechStreamFormat = streamFormat
+
+-- | The next chunk of samples, as soon as the server has sent one. A chunk always holds whole
+-- samples: the bytes of a sample split by the network are held until the rest arrives. An empty
+-- chunk is the end. A connection that fails in the middle of the answer throws an
+-- 'HttpException'; 'streamSpeech' turns it into a failure.
+readSpeechChunk :: SpeechStream -> IO ByteString
+readSpeechChunk stream = do
+  pending <- readIORef (streamPending stream)
+  let width = case sampleEncoding (streamFormat stream) of
+        PcmS16LE -> 2
+        PcmF32LE -> 4
+      (ready, rest) = BS.splitAt (BS.length pending - BS.length pending `mod` width) pending
+  if not (BS.null ready)
+    then writeIORef (streamPending stream) rest >> pure ready
+    else do
+      more <- streamRead stream
+      if BS.null more
+        then pure BS.empty
+        else writeIORef (streamPending stream) (pending <> more) >> readSpeechChunk stream
+
+-- | Ask for speech and call the action with the format and each chunk of samples, as they arrive.
+-- A connection that fails in the middle of the answer is an 'EndpointFailure' result.
+streamSpeech ::
+  Client -> SpeechRequest -> (SampleFormat -> ByteString -> IO ()) -> IO (Either CallFailure ())
+streamSpeech client request onChunk = withSpeechStream client request $ \case
+  Left failure -> pure (Left failure)
+  Right stream -> loop stream
+  where
+    loop stream = do
+      next <- try (readSpeechChunk stream)
+      case next of
+        Left (_ :: HttpException) ->
+          pure (Left (CallEndpoint (EndpointDown "the endpoint closed the connection in the middle of its answer")))
+        Right chunk
+          | BS.null chunk -> pure (Right ())
+          | otherwise -> onChunk (speechStreamFormat stream) chunk >> loop stream
 
 -- | The format and the samples of audio bytes, from the content type of the answer.
 speechFormatOf :: Maybe Text -> ByteString -> Either Text (SampleFormat, ByteString)

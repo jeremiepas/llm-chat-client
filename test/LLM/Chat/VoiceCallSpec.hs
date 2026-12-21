@@ -1,6 +1,11 @@
 module LLM.Chat.VoiceCallSpec (spec) where
 
+import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
+import Control.Exception (ErrorCall (..), throwIO)
+import Control.Monad (void)
+import Data.IORef (modifyIORef', newIORef, readIORef)
+import System.Timeout (timeout)
 import Data.String (fromString)
 import Data.Text qualified as T
 import LLM.Chat (Rejection (..))
@@ -17,6 +22,7 @@ spec = do
   fakeHttp
   decideCalls
   speechCalls
+  speechStreams
 
 fakeHttp :: Spec
 fakeHttp = describe "FakeHttp" $ do
@@ -124,3 +130,46 @@ speechCalls = describe "synthesizeSpeech" $ do
       case result of
         Left (CallBadAnswer _) -> pure ()
         other -> expectationFailure (show other)
+
+pcmType :: BS.ByteString
+pcmType = "audio/pcm;rate=24000;encoding=float;bits=32"
+
+speechStreams :: Spec
+speechStreams = describe "streamSpeech" $ do
+  let request = (defaultSpeechRequest "audio" "Bonjour") {speechResponseFormat = Just "pcm", speechStream = Just True}
+  it "Chunks arrive before the answer ends" $ do
+    gate <- newEmptyMVar
+    let reply = Reply 200 [("Content-Type", pcmType)] (Chunked [Chunk (BS.replicate 4000 1), WaitFor gate, Chunk (BS.replicate 400 2)])
+    withFakeHttp reply $ \endpoint _ -> do
+      client <- newClient endpoint
+      total <- newIORef (0 :: Int)
+      first <- newIORef True
+      result <- timeout 5000000 $ streamSpeech client request $ \format chunk -> do
+        format `shouldBe` SampleFormat PcmF32LE 24000 1
+        modifyIORef' total (+ BS.length chunk)
+        isFirst <- readIORef first
+        if isFirst then putMVar gate () else pure ()
+        modifyIORef' first (const False)
+      result `shouldBe` Just (Right ())
+      readIORef total >>= (`shouldBe` 4400)
+
+  it "A sample split across network chunks is held" $ do
+    g1 <- newEmptyMVar
+    g2 <- newEmptyMVar
+    let reply = Reply 200 [("Content-Type", pcmType)] (Chunked [Chunk (BS.pack [1, 2, 3]), WaitFor g1, Chunk (BS.pack [4, 5, 6, 7, 8]), WaitFor g2, Chunk (BS.pack [9, 10, 11, 12])])
+    withFakeHttp reply $ \endpoint _ -> do
+      client <- newClient endpoint
+      void (forkIO (threadDelay 50000 >> putMVar g1 () >> threadDelay 50000 >> putMVar g2 ()))
+      seen <- newIORef []
+      result <- timeout 5000000 $ streamSpeech client request $ \_ chunk -> modifyIORef' seen (chunk :)
+      result `shouldBe` Just (Right ())
+      chunks <- reverse <$> readIORef seen
+      all ((== 0) . (`mod` 4) . BS.length) chunks `shouldBe` True
+      BS.concat chunks `shouldBe` BS.pack [1 .. 12]
+
+  it "closes the response and rethrows when the body of the bracket throws" $ do
+    gate <- newEmptyMVar
+    withFakeHttp (Reply 200 [("Content-Type", pcmType)] (Chunked [Chunk (BS.replicate 8 1), WaitFor gate])) $ \endpoint _ -> do
+      client <- newClient endpoint
+      timeout 5000000 (withSpeechStream client request (\_ -> throwIO (ErrorCall "boom") :: IO ()))
+        `shouldThrow` errorCall "boom"

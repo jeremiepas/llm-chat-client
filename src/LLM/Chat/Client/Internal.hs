@@ -13,12 +13,14 @@ module LLM.Chat.Client.Internal
   , CallBody (..)
   , callText
   , callBinary
+  , withCallResponse
   , redact
   , endpointSecrets
   ) where
 
 import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
 import Data.Aeson (eitherDecode)
+import Data.ByteString qualified as BS
 import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.List qualified as List
@@ -35,11 +37,13 @@ import Network.HTTP.Client
   , Request (..)
   , RequestBody (..)
   , Response (..)
+  , brConsume
   , httpLbs
   , managerResponseTimeout
   , newManager
   , parseRequest
   , responseTimeoutMicro
+  , withResponse
   )
 import Network.HTTP.Client.MultipartFormData (Part, formDataBody)
 import Network.HTTP.Client.TLS (tlsManagerSettings)
@@ -275,22 +279,9 @@ callWith ::
   CallBody ->
   IO (Either CallFailure HttpAnswer)
 callWith binary client pathOf verb body =
-  case parseRequest (T.unpack (pathOf (endpointBaseUrl endpoint))) :: Maybe Request of
-    Nothing -> pure (Left (CallEndpoint (EndpointNotConfigured "the endpoint address is not a URL")))
-    Just base -> do
-      let plain =
-            base
-              { method = verb
-              , requestHeaders =
-                  [(hUserAgent, "llm-chat-client")]
-                    <> [(hContentType, "application/json") | JsonBody _ <- [body]]
-                    <> [(CI.mk (encodeUtf8 name), encodeUtf8 value) | (name, value) <- endpointHeaders endpoint]
-                    <> [(hAuthorization, "Bearer " <> encodeUtf8 key) | Just key <- [apiKey]]
-              }
-      request <- case body of
-        NoBody -> pure plain
-        JsonBody bytes -> pure plain {requestBody = RequestBodyLBS bytes}
-        FormBody parts -> formDataBody parts plain
+  buildRequest client pathOf verb body >>= \case
+    Left failure -> pure (Left failure)
+    Right request -> do
       answered <-
         try (try (httpLbs request (clientManager client)))
           :: IO (Either SomeException (Either HttpException (Response LBS.ByteString)))
@@ -325,9 +316,77 @@ callWith binary client pathOf verb body =
   where
     endpoint = clientEndpoint client
     secrets = endpointSecrets endpoint
+    lenient = decodeUtf8With lenientDecode
+
+-- | The request of a call, or why none can be made.
+buildRequest :: Client -> (Text -> Text) -> Method -> CallBody -> IO (Either CallFailure Request)
+buildRequest client pathOf verb body =
+  case parseRequest (T.unpack (pathOf (endpointBaseUrl endpoint))) :: Maybe Request of
+    Nothing -> pure (Left (CallEndpoint (EndpointNotConfigured "the endpoint address is not a URL")))
+    Just base -> do
+      let plain =
+            base
+              { method = verb
+              , requestHeaders =
+                  [(hUserAgent, "llm-chat-client")]
+                    <> [(hContentType, "application/json") | JsonBody _ <- [body]]
+                    <> [(CI.mk (encodeUtf8 name), encodeUtf8 value) | (name, value) <- endpointHeaders endpoint]
+                    <> [(hAuthorization, "Bearer " <> encodeUtf8 key) | Just key <- [apiKey]]
+              }
+      Right <$> case body of
+        NoBody -> pure plain
+        JsonBody bytes -> pure plain {requestBody = RequestBodyLBS bytes}
+        FormBody parts -> formDataBody parts plain
+  where
+    endpoint = clientEndpoint client
     apiKey = case endpointApiKey endpoint of
       Just key | not (T.null key) -> Just key
       _ -> Nothing
+
+-- | Send a request and hand its answer to the action while the body is still unread: on a success
+-- the redacted headers and a function that reads the next piece of the body (empty at the end), on
+-- anything else the typed failure. The response is closed when the action ends, on every exit.
+-- What the action throws goes on; what the connection throws is a failure given to the action.
+withCallResponse :: forall a.
+  Client ->
+  (Text -> Text) ->
+  Method ->
+  CallBody ->
+  (Either CallFailure ([(Text, Text)], IO BS.ByteString) -> IO a) ->
+  IO a
+withCallResponse client pathOf verb body act =
+  buildRequest client pathOf verb body >>= \case
+    Left failure -> act (Left failure)
+    Right request -> do
+      outcome <-
+        try
+          ( try
+              ( withResponse request (clientManager client) $ \response -> do
+                  let status = statusCode (responseStatus response)
+                  if status >= 200 && status < 300
+                    then
+                      let headers =
+                            [ (T.toLower (lenient (CI.original header)), redact secrets (lenient value))
+                            | (header, value) <- responseHeaders response
+                            ]
+                       in try (act (Right (headers, responseBody response)))
+                    else do
+                      pieces <- brConsume (responseBody response)
+                      try (act (Left (refusal secrets status (LBS.fromChunks pieces))))
+              )
+          )
+          :: IO (Either SomeException (Either HttpException (Either SomeException a)))
+      case outcome of
+        Left err
+          | Just asynchronous <- fromException err -> throwIO (asynchronous :: SomeAsyncException)
+          | otherwise -> act (Left (CallEndpoint (EndpointDown "the request to the endpoint failed")))
+        Right (Left err) ->
+          act (Left (CallEndpoint (EndpointDown (describeFailure (endpointTimeoutSeconds endpoint) err))))
+        Right (Right (Left raised)) -> throwIO raised
+        Right (Right (Right result)) -> pure result
+  where
+    endpoint = clientEndpoint client
+    secrets = endpointSecrets endpoint
     lenient = decodeUtf8With lenientDecode
 
 -- | The typed failure of an answer that is not a success.
