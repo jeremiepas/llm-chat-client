@@ -6,6 +6,13 @@ import Test.Hspec
 
 spec :: Spec
 spec = do
+  describe "classifyRejection batch size" $
+    it "The llama.cpp batch message is a size rejection" $ do
+      classifyRejection 500 "input (274 tokens) is too large to process. increase the physical batch size (current batch size: 256)"
+        `shouldBe` RejectedForSize
+      classifyRejection 400 "the question and its options (300 tokens) are too large to process. increase the batch size (current batch size: 256)"
+        `shouldBe` RejectedForSize
+
   describe "classifyRejection" $
     it "tells a context-size error, a server that is down, a refused key and any other rejection apart" $ do
       classifyRejection 400 "the request exceeds the available context size · exceed_context_size_error"

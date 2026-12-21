@@ -3,7 +3,9 @@ module LLM.Chat.RequestSpec (spec) where
 import Data.Aeson (Value (..), decode, object, (.=))
 import Data.Aeson.KeyMap qualified as KM
 import Data.Map.Strict qualified as Map
+import Data.ByteString.Lazy.Char8 qualified as LBS8
 import Data.Text (Text)
+import Data.Text qualified as T
 import LLM.Chat
 import Test.Hspec
 
@@ -96,6 +98,20 @@ spec = do
         Nothing -> expectationFailure "the request body is not JSON"
         Just (Object object') -> KM.member "reasoning_effort" object' `shouldBe` False
         Just other -> expectationFailure ("the request body is not an object: " <> show other)
+
+    it "A reasoning effort passes through" $
+      case bodyValue (request {requestSampling = Map.fromList [("reasoning_effort", String "low"), ("top_k", Number 20)]}) of
+        Just (Object object') -> do
+          KM.lookup "reasoning_effort" object' `shouldBe` Just (String "low")
+          KM.lookup "top_k" object' `shouldBe` Just (Number 20)
+        other -> expectationFailure ("unexpected body: " <> show other)
+
+    it "Thinking off wins over the sampling map" $ do
+      let body = requestBody (request {requestThinking = False, requestSampling = Map.fromList [("reasoning_effort", String "low")]})
+      length (T.breakOnAll "reasoning_effort" (T.pack (LBS8.unpack body))) `shouldBe` 1
+      case decode body of
+        Just (Object object') -> KM.lookup "reasoning_effort" object' `shouldBe` Just (String "none")
+        other -> expectationFailure ("unexpected body: " <> show other)
 
   describe "estimateRequest" $
     it "is positive, and grows with the texts of the request" $

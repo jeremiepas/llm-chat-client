@@ -4,6 +4,25 @@ All notable changes to `llm-chat-client` are listed here. Versions follow the
 [Package Versioning Policy](https://pvp.haskell.org): `A.B.C.D`, where `A.B` changes when the API
 breaks, `C` when something is added and `D` for a fix.
 
+## Unreleased
+
+- Added a decision client: `LLM.Chat.Decision` and `decide`, for the llama.cpp `POST /v1/systemone` endpoint.
+- Added a speech client: `LLM.Chat.Speech`, `synthesizeSpeech`, `withSpeechStream` and `streamSpeech`, for `POST /tts`.
+- Added a transcription client: `LLM.Chat.Transcription` and `transcribe`, for `POST /v1/audio/transcriptions`.
+- Added a router client: `LLM.Chat.Router` with `listRouterModels`, `loadRouterModel` and `unloadRouterModel`.
+- Added the sample helpers `SampleFormat`, `sampleFormatFromContentType`, `stripWavHeader` and `float32ToPcm16`.
+- Added the typed failure `CallFailure` and `callPromptTooLarge`, and the addresses `systemoneUrl`,
+  `transcriptionsUrl`, `rootUrl`, `ttsUrl` and `routerUrl`.
+- Realtime: added the PCM rate (`AudioPcmAt`), `ResponseConfig` with `requestResponseWith`, a `ToJSON`
+  instance for `ServerEvent`, `receiveRawFrame` and `sendRawEvent`, an `openRealtime` that gives up
+  after `endpointTimeoutSeconds`, and a `closeRealtime` that cannot hang on a stuck send.
+- `reasoning_effort` now passes through `Sampling` when thinking is on (thinking off still writes `none`).
+- `classifyRejection` reads a llama.cpp batch-size message (`too large to process`) as a size rejection.
+- Changed `AudioFormat`: it has a new constructor `AudioPcmAt Int`. If you match on `AudioFormat`
+  exhaustively, add a case for it.
+- Changed `SessionConfig`: it has a new field `sessionMaxOutputTokens`. If you build it by position
+  rather than with `defaultSessionConfig` and record syntax, add `Nothing`.
+
 ## 0.1.0.0
 
 - First version: chat completion and embedding requests over `http-client`, with request and reply

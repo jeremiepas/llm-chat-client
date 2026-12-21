@@ -6,6 +6,11 @@
 -- replaced before they are returned. A connection failure is described by
 -- its kind, never by the text of the exception, which can name the host.
 --
+-- The voice calls ('decide', 'synthesizeSpeech', 'withSpeechStream', 'streamSpeech', 'transcribe')
+-- talk to a llama.cpp server of build b12129 and report every failure as a 'CallFailure'. A LiteLLM
+-- proxy passes decisions without files and transcription with @response_format=json@; it does not
+-- pass @\/tts@, decision files or router management.
+--
 -- An 'Endpoint' is also what the Realtime client (@LLM.Chat.Realtime@) opens
 -- a WebSocket session on: it derives the @ws@ or @wss@ address from the same
 -- base address, sends the same key and extra headers, and gives a failure
@@ -18,90 +23,70 @@ module LLM.Chat.Client
   , newClient
   , chatCompletionsUrl
   , embeddingsUrl
+  , systemoneUrl
+  , transcriptionsUrl
+  , rootUrl
+  , ttsUrl
+  , routerUrl
     -- * One request
   , HttpAnswer (..)
   , EndpointFailure (..)
+  , CallFailure (..)
+  , callPromptTooLarge
   , postChat
   , postEmbeddings
     -- * Parsed requests
   , chatCompletion
   , createEmbeddings
+    -- * Voice calls
+  , decide
+  , synthesizeSpeech
+  , transcribe
+  , SpeechStream
+  , withSpeechStream
+  , speechStreamFormat
+  , readSpeechChunk
+  , streamSpeech
     -- * Redaction
   , redact
   , endpointSecrets
   ) where
 
-import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
 import Data.Aeson (eitherDecode)
+import Control.Exception (try)
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Network.HTTP.Client (HttpException)
 import Data.ByteString.Lazy qualified as LBS
-import Data.CaseInsensitive qualified as CI
-import Data.List qualified as List
+import Data.Maybe (fromMaybe)
 import Data.Text (Text)
 import Data.Text qualified as T
-import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
-import Data.Text.Encoding.Error (lenientDecode)
 import LLM.Chat (ModelRequest, Reply, errorMessage, parseReply, scrubAddresses)
 import LLM.Chat qualified as Chat
+import LLM.Chat.Decision (DecisionReply, DecisionRequest, decisionRequestBody, parseDecisionReply)
+import LLM.Chat.Speech
+  ( SampleEncoding (..)
+  , SampleFormat (..)
+  , SpeechAudio (..)
+  , SpeechRequest
+  , sampleFormatFromContentType
+  , speechRequestBody
+  , stripWavHeader
+  )
+import LLM.Chat.Transcription
+  ( TranscriptionReply
+  , TranscriptionRequest (..)
+  , parseTranscriptionReply
+  , transcriptionParts
+  )
 import LLM.Chat.Embedding
   ( EmbeddingReply
   , EmbeddingRequest (..)
   , embeddingRequestBody
   , parseEmbeddingReply
   )
-import Network.HTTP.Client
-  ( HttpException (..)
-  , HttpExceptionContent (..)
-  , Manager
-  , Request (..)
-  , RequestBody (..)
-  , Response (..)
-  , httpLbs
-  , managerResponseTimeout
-  , newManager
-  , parseRequest
-  , responseTimeoutMicro
-  )
-import Network.HTTP.Client.TLS (tlsManagerSettings)
-import Network.HTTP.Types (hAuthorization, hContentType, hUserAgent, statusCode)
-
--- | Where requests go and how they are authenticated.
-data Endpoint
-  = -- | An endpoint value, usually built with 'defaultEndpoint'.
-    MkEndpoint
-      { endpointBaseUrl :: Text
-        -- ^ Base address, for example @https:\/\/api.example.org\/v1@. A
-        -- trailing slash is ignored.
-      , endpointApiKey :: Maybe Text
-        -- ^ Bearer token, when the endpoint needs one.
-      , endpointHeaders :: [(Text, Text)]
-        -- ^ Extra request headers. Headers whose names look like credentials
-        -- are redacted from answers as well.
-      , endpointTimeoutSeconds :: Int
-        -- ^ How long one request may take, in seconds.
-      }
-  deriving stock (Eq, Show)
-
--- | An endpoint with no key, no extra headers, and a timeout of 600 seconds.
-defaultEndpoint :: Text -> Endpoint
-defaultEndpoint url = MkEndpoint url Nothing [] 600
-
--- | A connection manager and the endpoint it sends to.
-data Client = MkClient
-  { clientManager :: Manager
-  , clientEndpoint :: Endpoint
-  }
-
--- | Create a client for an endpoint. The connection manager is reused by
--- every request made with the client.
-newClient :: Endpoint -> IO Client
-newClient endpoint = do
-  manager <-
-    newManager
-      tlsManagerSettings
-        { managerResponseTimeout =
-            responseTimeoutMicro (max 1 (endpointTimeoutSeconds endpoint) * 1000000)
-        }
-  pure MkClient {clientManager = manager, clientEndpoint = endpoint}
+import LLM.Chat.Client.Internal
 
 -- | Where a chat completion is asked for, from the address of an endpoint.
 -- An address that already ends with @\/v1@ is not given it twice. The
@@ -114,34 +99,40 @@ chatCompletionsUrl address = joinPath "chat/completions" address
 embeddingsUrl :: Text -> Text
 embeddingsUrl address = joinPath "embeddings" address
 
+-- | Where a decision is asked for (@\/v1\/systemone@), from the address of an endpoint. An address
+-- that already ends with @\/v1@ is not given it twice.
+systemoneUrl :: Text -> Text
+systemoneUrl address = joinPath "systemone" address
+
+-- | Where a transcription is asked for (@\/v1\/audio\/transcriptions@), from the address of an
+-- endpoint. An address that already ends with @\/v1@ is not given it twice.
+transcriptionsUrl :: Text -> Text
+transcriptionsUrl address = joinPath "audio/transcriptions" address
+
+-- | The address of an endpoint without its trailing slashes and without one trailing @\/v1@: the
+-- root of a llama.cpp server, which serves @\/tts@ and @\/models@ there.
+rootUrl :: Text -> Text
+rootUrl address = fromMaybe base (T.stripSuffix "/v1" base)
+  where
+    base = T.dropWhileEnd (== '/') (T.strip address)
+
+-- | Where speech is asked for (@\/tts@, at the root of the server), from the address of an endpoint.
+ttsUrl :: Text -> Text
+ttsUrl address = rootUrl address <> "/tts"
+
+-- | A router address at the root of the server: @routerUrl \"\"@ is @\/models@ and
+-- @routerUrl \"load\"@ is @\/models\/load@.
+routerUrl :: Text -> Text -> Text
+routerUrl action address
+  | T.null action = rootUrl address <> "/models"
+  | otherwise = rootUrl address <> "/models/" <> action
+
 joinPath :: Text -> Text -> Text
 joinPath suffix address
   | "/v1" `T.isSuffixOf` base = base <> "/" <> suffix
   | otherwise = base <> "/v1/" <> suffix
   where
     base = T.dropWhileEnd (== '/') (T.strip address)
-
--- | What an endpoint answered: the status, the headers (names in lower case)
--- and the body. The key and the address parts have been redacted.
-data HttpAnswer = HttpAnswer
-  { answerStatus :: Int
-  -- ^ The HTTP status.
-  , answerHeaders :: [(Text, Text)]
-  -- ^ Response headers with lower-case names.
-  , answerBody :: LBS.ByteString
-  -- ^ The response body.
-  }
-  deriving stock (Eq, Show)
-
--- | Why an endpoint did not answer.
-data EndpointFailure
-  = -- | The endpoint cannot be used and no request was sent: its address is
-    -- not a URL. The text never holds the address.
-    EndpointNotConfigured Text
-  | -- | Nothing answered: the connection failed, timed out, or was closed.
-    -- The text says which and holds no address.
-    EndpointDown Text
-  deriving stock (Eq, Show)
 
 -- | Send one chat completion body and return the raw answer.
 postChat :: Client -> LBS.ByteString -> IO (Either EndpointFailure HttpAnswer)
@@ -166,6 +157,129 @@ createEmbeddings client request = do
   pure $ case result of
     Left failure -> Left (failureText failure)
     Right answer -> readEmbeddingAnswer (length (embeddingInput request)) answer
+
+-- | Ask a llama.cpp server several typed questions about a state in one call. A failure is a
+-- 'CallFailure': an input too large for the batch is 'CallPromptTooLarge', and a success that is
+-- not a readable reply is 'CallBadAnswer'.
+decide :: Client -> DecisionRequest -> IO (Either CallFailure DecisionReply)
+decide client request = do
+  result <- callText client systemoneUrl "POST" (JsonBody (decisionRequestBody request))
+  pure $ do
+    answer <- result
+    value <- either (\reason -> Left (CallBadAnswer ("the response is not valid JSON: " <> T.pack reason))) Right (eitherDecode (answerBody answer))
+    either (Left . CallBadAnswer) Right (parseDecisionReply request value)
+
+-- | Ask a llama.cpp server to say a text and read all of the audio. The format of the samples is
+-- read from the @Content-Type@ or from the WAV header, never assumed: a content type or a header
+-- that cannot be read is 'CallBadAnswer'. The audio bytes are returned unchanged.
+synthesizeSpeech :: Client -> SpeechRequest -> IO (Either CallFailure SpeechAudio)
+synthesizeSpeech client request = do
+  result <- callBinary client ttsUrl "POST" (JsonBody (speechRequestBody request))
+  pure $ do
+    answer <- result
+    (format, samples) <-
+      either (Left . CallBadAnswer) Right (speechFormatOf (lookup "content-type" (answerHeaders answer)) (LBS.toStrict (answerBody answer)))
+    pure (SpeechAudio format samples)
+
+-- | Send audio as a @multipart\/form-data@ body and read the text heard. A failure is a
+-- 'CallFailure'; a success that cannot be read is 'CallBadAnswer'.
+transcribe :: Client -> TranscriptionRequest -> IO (Either CallFailure TranscriptionReply)
+transcribe client request = do
+  result <- callText client transcriptionsUrl "POST" (FormBody (transcriptionParts request))
+  pure $ do
+    answer <- result
+    either (Left . CallBadAnswer) Right (parseTranscriptionReply (transcribeResponseFormat request) (answerBody answer))
+
+-- | A speech answer being read: its format, known before the first read, and the rest of the body.
+-- It is valid only inside 'withSpeechStream'.
+data SpeechStream = SpeechStream
+  { streamFormat :: SampleFormat
+  , streamRead :: IO ByteString
+  , streamPending :: IORef ByteString
+  }
+
+-- | Ask for speech and read the answer as it arrives. The action gets the stream, or the failure;
+-- the format is read from the @Content-Type@ or the WAV header before it gets the stream. The
+-- response is closed when the action ends, whether it returns or throws.
+withSpeechStream ::
+  Client -> SpeechRequest -> (Either CallFailure SpeechStream -> IO a) -> IO a
+withSpeechStream client request act =
+  withCallResponse client ttsUrl "POST" (JsonBody (speechRequestBody request)) $ \case
+    Left failure -> act (Left failure)
+    Right (headers, readBody) -> do
+      opened <- openStream (lookup "content-type" headers) readBody
+      case opened of
+        Left reason -> act (Left (CallBadAnswer reason))
+        Right (format, first) -> do
+          pending <- newIORef first
+          act (Right (SpeechStream format readBody pending))
+
+-- | Read the format, and the bytes after a WAV header, from the start of the body.
+openStream :: Maybe Text -> IO ByteString -> IO (Either Text (SampleFormat, ByteString))
+openStream contentType readBody = case contentType of
+  Just value
+    | isWav value -> gather BS.empty
+    | Just format <- sampleFormatFromContentType value -> pure (Right (format, BS.empty))
+  _ -> pure (Left "the speech answer has a content type that is not audio/wav or readable audio/pcm")
+  where
+    isWav value = any (`T.isPrefixOf` T.toLower (T.strip value)) ["audio/wav", "audio/x-wav", "audio/wave"]
+    gather buffer = do
+      more <- readBody
+      let buffered = buffer <> more
+      case stripWavHeader buffered of
+        Right found -> pure (Right found)
+        Left reason
+          | BS.null more || BS.length buffered > 65536 -> pure (Left reason)
+          | otherwise -> gather buffered
+
+-- | The format of the samples of a stream.
+speechStreamFormat :: SpeechStream -> SampleFormat
+speechStreamFormat = streamFormat
+
+-- | The next chunk of samples, as soon as the server has sent one. A chunk always holds whole
+-- samples: the bytes of a sample split by the network are held until the rest arrives. An empty
+-- chunk is the end. A connection that fails in the middle of the answer throws an
+-- 'HttpException'; 'streamSpeech' turns it into a failure.
+readSpeechChunk :: SpeechStream -> IO ByteString
+readSpeechChunk stream = do
+  pending <- readIORef (streamPending stream)
+  let width = case sampleEncoding (streamFormat stream) of
+        PcmS16LE -> 2
+        PcmF32LE -> 4
+      (ready, rest) = BS.splitAt (BS.length pending - BS.length pending `mod` width) pending
+  if not (BS.null ready)
+    then writeIORef (streamPending stream) rest >> pure ready
+    else do
+      more <- streamRead stream
+      if BS.null more
+        then pure BS.empty
+        else writeIORef (streamPending stream) (pending <> more) >> readSpeechChunk stream
+
+-- | Ask for speech and call the action with the format and each chunk of samples, as they arrive.
+-- A connection that fails in the middle of the answer is an 'EndpointFailure' result.
+streamSpeech ::
+  Client -> SpeechRequest -> (SampleFormat -> ByteString -> IO ()) -> IO (Either CallFailure ())
+streamSpeech client request onChunk = withSpeechStream client request $ \case
+  Left failure -> pure (Left failure)
+  Right stream -> loop stream
+  where
+    loop stream = do
+      next <- try (readSpeechChunk stream)
+      case next of
+        Left (_ :: HttpException) ->
+          pure (Left (CallEndpoint (EndpointDown "the endpoint closed the connection in the middle of its answer")))
+        Right chunk
+          | BS.null chunk -> pure (Right ())
+          | otherwise -> onChunk (speechStreamFormat stream) chunk >> loop stream
+
+-- | The format and the samples of audio bytes, from the content type of the answer.
+speechFormatOf :: Maybe Text -> ByteString -> Either Text (SampleFormat, ByteString)
+speechFormatOf contentType bytes = case contentType of
+  Just value
+    | any (`T.isPrefixOf` T.toLower (T.strip value)) ["audio/wav", "audio/x-wav", "audio/wave"] ->
+        stripWavHeader bytes
+    | Just format <- sampleFormatFromContentType value -> Right (format, bytes)
+  _ -> Left "the speech answer has a content type that is not audio/wav or readable audio/pcm"
 
 readChatAnswer :: HttpAnswer -> Either Text Reply
 readChatAnswer answer
@@ -201,110 +315,3 @@ failureText = \case
 isSuccess :: Int -> Bool
 isSuccess status = status >= 200 && status < 300
 
-postWith ::
-  (Text -> Text) ->
-  Client ->
-  LBS.ByteString ->
-  IO (Either EndpointFailure HttpAnswer)
-postWith pathOf client body =
-  case parseRequest (T.unpack (pathOf (endpointBaseUrl endpoint))) :: Maybe Request of
-    Nothing -> pure (Left (EndpointNotConfigured "the endpoint address is not a URL"))
-    Just base -> do
-      let request =
-            base
-              { method = "POST"
-              , requestBody = RequestBodyLBS body
-              , requestHeaders =
-                  [(hContentType, "application/json"), (hUserAgent, "llm-chat-client")]
-                    <> customHeaders
-                    <> [(hAuthorization, "Bearer " <> encodeUtf8 key) | Just key <- [apiKey]]
-              }
-          secrets = endpointSecrets endpoint
-      answered <-
-        try (try (httpLbs request (clientManager client)))
-          :: IO (Either SomeException (Either HttpException (Response LBS.ByteString)))
-      case answered of
-        -- An exception thrown at this thread from outside is not a failure
-        -- of the endpoint: it goes on. Anything else raised while the
-        -- request was out says nothing that may be shown.
-        Left err -> case fromException err of
-          Just asynchronous -> throwIO (asynchronous :: SomeAsyncException)
-          Nothing -> pure (Left (EndpointDown "the request to the endpoint failed"))
-        Right (Left err) ->
-          pure (Left (EndpointDown (describeFailure (endpointTimeoutSeconds endpoint) err)))
-        Right (Right response) ->
-          pure
-            ( Right
-                HttpAnswer
-                  { answerStatus = statusCode (responseStatus response)
-                  , answerHeaders =
-                      [ (T.toLower (lenient (CI.original header)), redact secrets (lenient value))
-                      | (header, value) <- responseHeaders response
-                      ]
-                  , answerBody =
-                      LBS.fromStrict (encodeUtf8 (redact secrets (lenient (LBS.toStrict (responseBody response)))))
-                  }
-            )
-  where
-    endpoint = clientEndpoint client
-    apiKey = case endpointApiKey endpoint of
-      Just key | not (T.null key) -> Just key
-      _ -> Nothing
-    customHeaders =
-      [ (CI.mk (encodeUtf8 name), encodeUtf8 value)
-      | (name, value) <- endpointHeaders endpoint
-      ]
-    lenient = decodeUtf8With lenientDecode
-
--- | What of an endpoint must not be read in anything shown: its API key (when not empty), the
--- values of its extra headers named @authorization@, @proxy-authorization@, @x-api-key@ or
--- @api-key@, and the parts of its address (the address, its authority and its host, those of four
--- characters or more). The HTTP client and the Realtime client both redact with this list.
-endpointSecrets :: Endpoint -> [Text]
-endpointSecrets endpoint = keySecrets <> addressParts (endpointBaseUrl endpoint)
-  where
-    keySecrets =
-      [key | Just key <- [endpointApiKey endpoint], not (T.null key)]
-        <> [ value
-           | (name, value) <- endpointHeaders endpoint
-           , T.toLower name `elem` ["authorization", "proxy-authorization", "x-api-key", "api-key"]
-           , not (T.null value)
-           ]
-
--- | What of an address must not be read anywhere: the address as written,
--- without its last slashes, its authority, and its host. Longest first, so
--- that a part is never left behind by the replacement of another.
-addressParts :: Text -> [Text]
-addressParts address =
-  [part | part <- [T.strip address, T.dropWhileEnd (== '/') (T.strip address), authority, host], T.length part >= 4]
-  where
-    afterScheme =
-      let (_, rest) = T.breakOn "://" address
-       in if T.null rest then address else T.drop 3 rest
-    authority = T.takeWhile (`notElem` ['/', '?', '#']) afterScheme
-    host = T.takeWhile (/= ':') (T.takeWhileEnd (/= '@') authority)
-
--- | A text with every occurrence of these values replaced by
--- @\<redacted\>@.
-redact :: [Text] -> Text -> Text
-redact secrets text = List.foldl' (\current secret -> T.replace secret "<redacted>" current) text secrets
-
--- | Why nothing answered, by its kind. The text of an exception names the
--- host it was sent to, so it is never shown.
-describeFailure :: Int -> HttpException -> Text
-describeFailure timeoutSeconds = \case
-  InvalidUrlException _ _ -> "the address of the endpoint is not a URL"
-  HttpExceptionRequest _ content -> case content of
-    ConnectionFailure _ -> "the connection to the endpoint failed"
-    ConnectionTimeout -> "the connection to the endpoint timed out"
-    ResponseTimeout ->
-      "the endpoint did not answer within " <> T.pack (show timeoutSeconds) <> " seconds"
-    ConnectionClosed -> "the endpoint closed the connection before it answered"
-    NoResponseDataReceived -> "the endpoint closed the connection before it answered"
-    IncompleteHeaders -> "the endpoint closed the connection in the middle of its answer"
-    ResponseBodyTooShort _ _ -> "the endpoint closed the connection in the middle of its answer"
-    InvalidChunkHeaders -> "the endpoint closed the connection in the middle of its answer"
-    TlsNotSupported -> "the secure connection to the endpoint could not be made"
-    InternalException _ -> "the connection to the endpoint failed"
-    ProxyConnectException _ _ _ -> "the proxy in front of the endpoint refused the connection"
-    _ -> "the request to the endpoint failed"

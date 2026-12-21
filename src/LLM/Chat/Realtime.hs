@@ -2,8 +2,14 @@
 -- A Realtime session: one WebSocket connection per conversation with an
 -- OpenAI-compatible Realtime endpoint.
 --
--- Only some servers serve @\/v1\/realtime@: OpenAI, and a LiteLLM proxy in front of it. llama.cpp
--- and vLLM do not, and a session opened on them fails with a 'RealtimeFailure'. Failures are
+-- Only some servers serve @\/v1\/realtime@: OpenAI, a LiteLLM proxy in front of it, and llama.cpp
+-- from build b12129. vLLM does not, and a session opened on it fails with a 'RealtimeFailure'.
+-- llama.cpp takes PCM16 at 16000 Hz in and gives PCM16 at 24000 Hz out (read the rates from the
+-- @session.created@ event), has no server turn detection (commit the audio yourself), and accepts
+-- only session update, append, commit, clear, item create (user text and function output),
+-- response create and cancel. Opening is bounded by the timeout of the endpoint, and closing waits
+-- at most one second for a stuck send. 'receiveRawFrame' and 'sendRawEvent' relay frames the library
+-- does not model. Failures are
 -- values, never exceptions (an asynchronous exception excepted), and none contains the API key or
 -- the host of the endpoint. The events are in "LLM.Chat.Realtime.Event".
 module LLM.Chat.Realtime
@@ -18,6 +24,8 @@ module LLM.Chat.Realtime
   , withRealtime
   , sendEvent
   , receiveEvent
+  , receiveRawFrame
+  , sendRawEvent
 
     -- * Voice-loop helpers
   , appendAudio
@@ -25,11 +33,12 @@ module LLM.Chat.Realtime
   , commitAudio
   , clearAudio
   , requestResponse
+  , requestResponseWith
   , cancelResponse
   , answerFunctionCall
   ) where
 
-import Control.Concurrent (forkIOWithUnmask, killThread)
+import Control.Concurrent (ThreadId, forkIO, forkIOWithUnmask, killThread)
 import Control.Concurrent.MVar
   ( MVar
   , modifyMVar
@@ -51,7 +60,10 @@ import Control.Exception
   , try
   , finally
   )
-import Data.Aeson (encode, toJSON)
+import System.Timeout (timeout)
+import Control.Monad (void)
+import Data.Aeson (Object, Value (..), encode, toJSON)
+import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
 import Data.ByteString.Base64 qualified as B64
 import Data.ByteString.Lazy qualified as LBS
@@ -65,8 +77,10 @@ import LLM.Chat.Client (Endpoint (..), endpointSecrets, redact)
 import LLM.Chat.Realtime.Event
   ( ClientEvent (..)
   , ConversationItem (..)
+  , ResponseConfig
   , ServerEvent (..)
   , decodeServerEvent
+  , responseObject
   )
 import Network.HTTP.Types.URI (urlEncode)
 import Network.WebSockets qualified as WS
@@ -94,12 +108,13 @@ data Session = Session
   , sessionClosed :: MVar Bool
   , sessionRelease :: MVar ()
   , sessionSecrets :: [Text]
+  , sessionTransport :: ThreadId
   }
 
 -- | Open a session on the endpoint for a model. The handshake carries
 -- @Authorization: Bearer \<key\>@ when the endpoint has a key, and every extra header of the
 -- endpoint; it carries no @OpenAI-Beta@ header. A failure is a 'Left', never an exception, except an
--- asynchronous one.
+-- asynchronous one. The handshake is abandoned after 'endpointTimeoutSeconds' seconds.
 openRealtime :: Endpoint -> Text -> IO (Either RealtimeFailure Session)
 openRealtime endpoint model =
   case realtimeUrl (endpointBaseUrl endpoint) model of
@@ -124,23 +139,37 @@ openRealtime endpoint model =
           case r of
             Left e -> () <$ tryPutMVar ready (Left (failureOf secrets e))
             Right () -> pure ()
-        outcome <- takeMVar ready `onException` killThread tid
-        case outcome of
-          Left failure -> pure (Left failure)
-          Right conn -> do
+        waited <- timeout (max 1 (endpointTimeoutSeconds endpoint) * 1000000) (takeMVar ready) `onException` killThread tid
+        case waited of
+          Nothing -> do
+            killThread tid
+            pure
+              ( Left
+                  ( RealtimeConnectionFailed
+                      ("the session did not open within " <> T.pack (show (max 1 (endpointTimeoutSeconds endpoint))) <> " seconds")
+                  )
+              )
+          Just (Left failure) -> pure (Left failure)
+          Just (Right conn) -> do
             lock <- newMVar ()
             closed <- newMVar False
-            pure (Right (Session conn lock closed release secrets))
+            pure (Right (Session conn lock closed release secrets tid))
 
--- | Close a session with a normal close frame. Safe to call more than once; later calls do nothing.
+-- | Close a session with a normal close frame. It waits at most one second for the send lock, so a
+-- stuck send does not hold it, and it always releases the transport, which closes the socket. Safe to
+-- call more than once; later calls do nothing.
 closeRealtime :: Session -> IO ()
 closeRealtime session = do
   first <- modifyMVar (sessionClosed session) (\closed -> pure (True, not closed))
   if first
-    then
-      ( () <$ attempt (withMVar (sessionSendLock session) (\() -> WS.sendClose (sessionConnection session) ("" :: Text)))
-      )
+    then do
+      sent <- attempt (timeout 1000000 (withMVar (sessionSendLock session) (\() -> WS.sendClose (sessionConnection session) ("" :: Text))))
         `finally` putMVar (sessionRelease session) ()
+      -- A send that holds the lock and does not return keeps the socket from closing under it:
+      -- the transport thread is stopped, which closes the socket and fails that send.
+      case sent of
+        Right (Just ()) -> pure ()
+        _ -> void (forkIO (killThread (sessionTransport session)))
     else pure ()
 
 -- | Open a session, run the body, and close the session on every exit of the body, including an
@@ -177,6 +206,28 @@ receiveEvent session = do
   where
     secrets = sessionSecrets session
 
+-- | The bytes of the next text frame, as the server sent them and without decoding, for a facade
+-- that forwards frames. A binary frame is a 'RealtimeBadFrame'; other failures are as for
+-- 'receiveEvent'.
+receiveRawFrame :: Session -> IO (Either RealtimeFailure LBS.ByteString)
+receiveRawFrame session = do
+  r <- attempt (WS.receiveDataMessage (sessionConnection session))
+  pure $ case r of
+    Left e -> Left (failureOf (sessionSecrets session) e)
+    Right (WS.Binary _) -> Left (RealtimeBadFrame "binary frame")
+    Right (WS.Text bytes _) -> Right bytes
+
+-- | Send a JSON object as it is, for a client event the library does not model, under the send
+-- lock. An object without a string @type@ is refused with a 'RealtimeBadFrame' and nothing is
+-- sent.
+sendRawEvent :: Session -> Object -> IO (Either RealtimeFailure ())
+sendRawEvent session event = case KM.lookup "type" event of
+  Just (String _) ->
+    fmap (either (Left . failureOf (sessionSecrets session)) Right) . attempt $
+      withMVar (sessionSendLock session) $ \() ->
+        WS.sendTextData (sessionConnection session) (encode (Object event))
+  _ -> pure (Left (RealtimeBadFrame "the event has no string type"))
+
 -- | Send raw audio bytes as @input_audio_buffer.append@, base64-encoded.
 appendAudio :: Session -> ByteString -> IO (Either RealtimeFailure ())
 appendAudio session bytes =
@@ -200,6 +251,11 @@ clearAudio session = sendEvent session (InputAudioBufferClear Nothing)
 -- | Send @response.create@ with no overrides.
 requestResponse :: Session -> IO (Either RealtimeFailure ())
 requestResponse session = sendEvent session (ResponseCreate Nothing Nothing)
+
+-- | Send @response.create@ with the overrides of a 'ResponseConfig' as its @response@ object.
+requestResponseWith :: Session -> ResponseConfig -> IO (Either RealtimeFailure ())
+requestResponseWith session config =
+  sendEvent session (ResponseCreate Nothing (Just (responseObject config)))
 
 -- | Send @response.cancel@ for the response in progress.
 cancelResponse :: Session -> IO (Either RealtimeFailure ())

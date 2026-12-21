@@ -1,9 +1,13 @@
 -- |
 -- Typed client and server events of the Realtime protocol, and their JSON.
 --
--- These are the events of the @\/v1\/realtime@ WebSocket endpoint, which OpenAI serves, and a
--- LiteLLM proxy in front of it. llama.cpp and vLLM do not serve @\/v1\/realtime@. The module is
--- pure: it has the eleven client events, the session configuration, and the server events, which
+-- These are the events of the @\/v1\/realtime@ WebSocket endpoint, which OpenAI serves, a LiteLLM
+-- proxy in front of it, and llama.cpp from build b12129. vLLM does not serve it. llama.cpp takes
+-- PCM16 at 16000 Hz in and gives PCM16 at 24000 Hz out (read the rates from @session.created@),
+-- has no server turn detection, and accepts only session update, append, commit, clear, item create
+-- (user text and function output), response create and cancel. The module is
+-- pure: it has the eleven client events, the response configuration, a 'ToJSON' instance for the
+-- server events so that a facade can re-emit them, the session configuration, and the server events, which
 -- decode to a typed event or, for an unknown @type@, to 'ServerOther' holding the whole object.
 -- The sessions that send and receive them are in "LLM.Chat.Realtime".
 module LLM.Chat.Realtime.Event
@@ -13,6 +17,10 @@ module LLM.Chat.Realtime.Event
   , clientEventType
   , SessionConfig (..)
   , AudioFormat (..)
+  , MaxOutputTokens (..)
+  , ResponseConfig (..)
+  , defaultResponseConfig
+  , responseObject
   , TurnDetection (..)
   , InputTranscription (..)
   , FunctionTool (..)
@@ -114,6 +122,8 @@ data SessionConfig = SessionConfig
   -- ^ The function tools.
   , sessionToolChoice :: Maybe ToolChoice
   -- ^ How the model picks a tool.
+  , sessionMaxOutputTokens :: Maybe MaxOutputTokens
+  -- ^ The limit on the tokens of one answer, written as @session.max_output_tokens@.
   , sessionExtra :: Object
   -- ^ A free object merged last at the top level of @session@; its keys win over the typed fields.
   }
@@ -132,6 +142,7 @@ defaultSessionConfig =
     , sessionInputTranscription = Nothing
     , sessionTools = Nothing
     , sessionToolChoice = Nothing
+    , sessionMaxOutputTokens = Nothing
     , sessionExtra = KM.empty
     }
 
@@ -139,11 +150,59 @@ defaultSessionConfig =
 data AudioFormat
   = -- | @audio/pcm@ at 24000 Hz.
     AudioPcm
+  | -- | @audio/pcm@ at the given rate in Hz.
+    AudioPcmAt Int
   | -- | @audio/pcmu@ (G.711 μ-law).
     AudioPcmu
   | -- | @audio/pcma@ (G.711 A-law).
     AudioPcma
   deriving stock (Eq, Show)
+
+-- | A limit on the tokens of an answer.
+data MaxOutputTokens
+  = -- | At most this many tokens.
+    MaxOutputTokens Int
+  | -- | No limit, written as @\"inf\"@.
+    MaxOutputTokensInf
+  deriving stock (Eq, Show)
+
+instance ToJSON MaxOutputTokens where
+  toJSON = \case
+    MaxOutputTokens n -> toJSON n
+    MaxOutputTokensInf -> String "inf"
+
+-- | The overrides of one @response.create@, written as its @response@ object. A field left unset
+-- is not written.
+data ResponseConfig = ResponseConfig
+  { responseOutputModalities :: Maybe [Text]
+  -- ^ The @output_modalities@ of this response.
+  , responseMaxOutputTokens :: Maybe MaxOutputTokens
+  -- ^ The limit on the tokens of this response.
+  , responseInstructions :: Maybe Text
+  -- ^ The instructions of this response.
+  , responseToolChoice :: Maybe ToolChoice
+  -- ^ How the model picks a tool for this response.
+  , responseExtra :: Object
+  -- ^ A free object merged last; its keys win over the typed fields.
+  }
+  deriving stock (Eq, Show)
+
+-- | A response configuration with every field unset.
+defaultResponseConfig :: ResponseConfig
+defaultResponseConfig = ResponseConfig Nothing Nothing Nothing Nothing KM.empty
+
+-- | The @response@ object of a configuration, with 'responseExtra' merged last so its keys win.
+responseObject :: ResponseConfig -> Object
+responseObject c =
+  KM.union (responseExtra c) $
+    KM.fromList
+      ( catMaybes
+          [ opt "output_modalities" (responseOutputModalities c)
+          , opt "max_output_tokens" (responseMaxOutputTokens c)
+          , opt "instructions" (responseInstructions c)
+          , opt "tool_choice" (responseToolChoice c)
+          ]
+      )
 
 -- | The turn detection of the input audio.
 data TurnDetection
@@ -188,6 +247,7 @@ data ToolChoice
 instance ToJSON AudioFormat where
   toJSON = \case
     AudioPcm -> object ["type" .= ("audio/pcm" :: Text), "rate" .= (24000 :: Int)]
+    AudioPcmAt rate -> object ["type" .= ("audio/pcm" :: Text), "rate" .= rate]
     AudioPcmu -> object ["type" .= ("audio/pcmu" :: Text)]
     AudioPcma -> object ["type" .= ("audio/pcma" :: Text)]
 
@@ -239,6 +299,7 @@ sessionObject c = KM.union (sessionExtra c) typed
               , nonEmpty "audio" (catMaybes [nonEmpty "input" input, nonEmpty "output" output])
               , opt "tools" (sessionTools c)
               , opt "tool_choice" (sessionToolChoice c)
+              , opt "max_output_tokens" (sessionMaxOutputTokens c)
               ]
         )
     input =
@@ -429,6 +490,70 @@ data ServerEvent
   | -- | Any other event: its @type@ and the whole JSON object.
     ServerOther Text Object
   deriving stock (Eq, Show)
+
+-- | Encode an event as the server writes it, so that 'decodeServerEvent' reads back the same event.
+-- Fields the decoder drops are not written; 'ServerOther' encodes to the object it holds.
+instance ToJSON ServerEvent where
+  toJSON = \case
+    SessionCreated e session -> typed "session.created" e ["session" .= session]
+    SessionUpdated e session -> typed "session.updated" e ["session" .= session]
+    ServerErrorEvent e err ->
+      typed
+        "error"
+        e
+        [ "error"
+            .= object
+              ( [ "type" .= errorType err
+                , "message" .= errorMessage err
+                ]
+                  <> catMaybes
+                    [ opt "code" (errorCode err)
+                    , opt "param" (errorParam err)
+                    , opt "event_id" (errorEventId err)
+                    ]
+              )
+        ]
+    SpeechStarted e ms item -> typed "input_audio_buffer.speech_started" e ["audio_start_ms" .= ms, "item_id" .= item]
+    SpeechStopped e ms item -> typed "input_audio_buffer.speech_stopped" e ["audio_end_ms" .= ms, "item_id" .= item]
+    AudioBufferCommitted e item previous ->
+      typed "input_audio_buffer.committed" e (("item_id" .= item) : catMaybes [opt "previous_item_id" previous])
+    AudioBufferCleared e -> typed "input_audio_buffer.cleared" e []
+    TranscriptionDelta e item index delta ->
+      typed
+        "conversation.item.input_audio_transcription.delta"
+        e
+        (("item_id" .= item) : catMaybes [opt "content_index" index, opt "delta" delta])
+    TranscriptionCompleted e item index transcript ->
+      typed
+        "conversation.item.input_audio_transcription.completed"
+        e
+        ["item_id" .= item, "content_index" .= index, "transcript" .= transcript]
+    ResponseCreated e response -> typed "response.created" e ["response" .= response]
+    ResponseDone e response -> typed "response.done" e ["response" .= response]
+    OutputAudioDelta e r i o c d -> content "response.output_audio.delta" "delta" e r i o c d
+    OutputAudioDone e r i o c ->
+      typed "response.output_audio.done" e ["response_id" .= r, "item_id" .= i, "output_index" .= o, "content_index" .= c]
+    OutputAudioTranscriptDelta e r i o c d -> content "response.output_audio_transcript.delta" "delta" e r i o c d
+    OutputAudioTranscriptDone e r i o c d -> content "response.output_audio_transcript.done" "transcript" e r i o c d
+    OutputTextDelta e r i o c d -> content "response.output_text.delta" "delta" e r i o c d
+    OutputTextDone e r i o c d -> content "response.output_text.done" "text" e r i o c d
+    FunctionCallArgumentsDelta e r i o call d ->
+      typed
+        "response.function_call_arguments.delta"
+        e
+        ["response_id" .= r, "item_id" .= i, "output_index" .= o, "call_id" .= call, "delta" .= d]
+    FunctionCallArgumentsDone e r i o call name arguments ->
+      typed
+        "response.function_call_arguments.done"
+        e
+        ["response_id" .= r, "item_id" .= i, "output_index" .= o, "call_id" .= call, "name" .= name, "arguments" .= arguments]
+    RateLimitsUpdated e limits -> typed "rate_limits.updated" e ["rate_limits" .= limits]
+    ServerOther _ o -> Object o
+    where
+      typed :: Text -> Text -> [Pair] -> Value
+      typed ty e rest = object (("type" .= ty) : ("event_id" .= e) : rest)
+      content ty field e r i o c d =
+        typed ty e ["response_id" .= (r :: Text), "item_id" .= (i :: Text), "output_index" .= (o :: Int), "content_index" .= (c :: Int), Key.fromText field .= (d :: Text)]
 
 -- | Decode a server frame. A frame of an unknown @type@ gives 'ServerOther'; a frame of a known
 -- @type@ whose fields do not match gives a 'Left' naming the type.
