@@ -16,6 +16,7 @@ module LLM.Chat.Realtime.Event
   , clientEventType
   , SessionConfig (..)
   , AudioFormat (..)
+  , MaxOutputTokens (..)
   , TurnDetection (..)
   , InputTranscription (..)
   , FunctionTool (..)
@@ -117,6 +118,8 @@ data SessionConfig = SessionConfig
   -- ^ The function tools.
   , sessionToolChoice :: Maybe ToolChoice
   -- ^ How the model picks a tool.
+  , sessionMaxOutputTokens :: Maybe MaxOutputTokens
+  -- ^ The limit on the tokens of one answer, written as @session.max_output_tokens@.
   , sessionExtra :: Object
   -- ^ A free object merged last at the top level of @session@; its keys win over the typed fields.
   }
@@ -135,6 +138,7 @@ defaultSessionConfig =
     , sessionInputTranscription = Nothing
     , sessionTools = Nothing
     , sessionToolChoice = Nothing
+    , sessionMaxOutputTokens = Nothing
     , sessionExtra = KM.empty
     }
 
@@ -142,11 +146,26 @@ defaultSessionConfig =
 data AudioFormat
   = -- | @audio/pcm@ at 24000 Hz.
     AudioPcm
+  | -- | @audio/pcm@ at the given rate in Hz.
+    AudioPcmAt Int
   | -- | @audio/pcmu@ (G.711 μ-law).
     AudioPcmu
   | -- | @audio/pcma@ (G.711 A-law).
     AudioPcma
   deriving stock (Eq, Show)
+
+-- | A limit on the tokens of an answer.
+data MaxOutputTokens
+  = -- | At most this many tokens.
+    MaxOutputTokens Int
+  | -- | No limit, written as @\"inf\"@.
+    MaxOutputTokensInf
+  deriving stock (Eq, Show)
+
+instance ToJSON MaxOutputTokens where
+  toJSON = \case
+    MaxOutputTokens n -> toJSON n
+    MaxOutputTokensInf -> String "inf"
 
 -- | The turn detection of the input audio.
 data TurnDetection
@@ -191,6 +210,7 @@ data ToolChoice
 instance ToJSON AudioFormat where
   toJSON = \case
     AudioPcm -> object ["type" .= ("audio/pcm" :: Text), "rate" .= (24000 :: Int)]
+    AudioPcmAt rate -> object ["type" .= ("audio/pcm" :: Text), "rate" .= rate]
     AudioPcmu -> object ["type" .= ("audio/pcmu" :: Text)]
     AudioPcma -> object ["type" .= ("audio/pcma" :: Text)]
 
@@ -242,6 +262,7 @@ sessionObject c = KM.union (sessionExtra c) typed
               , nonEmpty "audio" (catMaybes [nonEmpty "input" input, nonEmpty "output" output])
               , opt "tools" (sessionTools c)
               , opt "tool_choice" (sessionToolChoice c)
+              , opt "max_output_tokens" (sessionMaxOutputTokens c)
               ]
         )
     input =

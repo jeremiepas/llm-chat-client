@@ -224,6 +224,15 @@ spec = describe "LLM.Chat.Realtime.Event" $ do
           ]
       KM.member "instructions" (sessionObject cfg) `shouldBe` False
 
+    it "PCM at 16000 Hz is encoded" $ do
+      let session = sessionObject defaultSessionConfig {sessionInputFormat = Just (AudioPcmAt 16000), sessionOutputFormat = Just (AudioPcmAt 24000)}
+      toJSON session `shouldBe` object ["type" .= ("realtime" :: Text), "audio" .= object ["input" .= object ["format" .= object ["type" .= ("audio/pcm" :: Text), "rate" .= (16000 :: Int)]], "output" .= object ["format" .= object ["type" .= ("audio/pcm" :: Text), "rate" .= (24000 :: Int)]]]]
+
+    it "The output token limit is encoded" $ do
+      KM.lookup "max_output_tokens" (sessionObject defaultSessionConfig {sessionMaxOutputTokens = Just (MaxOutputTokens 200)}) `shouldBe` Just (Number 200)
+      KM.lookup "max_output_tokens" (sessionObject defaultSessionConfig {sessionMaxOutputTokens = Just MaxOutputTokensInf}) `shouldBe` Just (String "inf")
+      KM.member "max_output_tokens" (sessionObject defaultSessionConfig) `shouldBe` False
+
     it "writes only the type for the default configuration" $
       toJSON defaultSessionConfig `shouldBe` object ["type" .= ("realtime" :: Text)]
 
