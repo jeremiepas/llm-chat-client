@@ -8,12 +8,22 @@ module LLM.Chat.Speech
     SpeechRequest (..)
   , defaultSpeechRequest
   , speechRequestBody
+    -- * Sample formats
+  , SampleEncoding (..)
+  , SampleFormat (..)
+  , sampleFormatFromContentType
+  , stripWavHeader
   ) where
 
 import Data.Aeson.Encoding (Encoding, encodingToLazyByteString)
 import Data.Aeson.Encoding qualified as E
 import Data.ByteString.Lazy qualified as LBS
+import Data.Bits (shiftL, (.|.))
+import Data.ByteString (ByteString)
+import Data.ByteString qualified as BS
 import Data.Text (Text)
+import Data.Text qualified as T
+import Text.Read (readMaybe)
 
 -- | A speech request. A field that is 'Nothing' is not written.
 data SpeechRequest = SpeechRequest
@@ -53,3 +63,86 @@ requestEncoding request =
         <> foldMap (E.pair "response_format" . E.text) (speechResponseFormat request)
         <> foldMap (E.pair "stream" . E.bool) (speechStream request)
     )
+
+-- | How the samples of an audio answer are written. Both are little-endian.
+data SampleEncoding
+  = -- | Signed 16-bit integers.
+    PcmS16LE
+  | -- | 32-bit floats.
+    PcmF32LE
+  deriving stock (Eq, Show)
+
+-- | The format of the samples of an audio answer.
+data SampleFormat = SampleFormat
+  { sampleEncoding :: SampleEncoding
+  -- ^ How a sample is written.
+  , sampleRate :: Int
+  -- ^ Samples per second.
+  , sampleChannels :: Int
+  -- ^ The number of channels.
+  }
+  deriving stock (Eq, Show)
+
+-- | Read the format of raw samples from a @Content-Type@ such as
+-- @audio\/pcm;rate=24000;encoding=float;bits=32@. The rate is required; the encoding is float
+-- with 32 bits and signed integer with 16 bits (the default); the channels default to one. Any
+-- other content type, or a parameter that cannot be read, gives 'Nothing'.
+sampleFormatFromContentType :: Text -> Maybe SampleFormat
+sampleFormatFromContentType contentType = case map T.strip (T.splitOn ";" (T.toLower contentType)) of
+  "audio/pcm" : params -> do
+    let parameters = [(T.strip k, T.strip (T.drop 1 v)) | param <- params, let (k, v) = T.breakOn "=" param]
+    rate <- lookup "rate" parameters >>= number
+    channels <- maybe (Just 1) number (lookup "channels" parameters)
+    encoding <- case (lookup "encoding" parameters, lookup "bits" parameters) of
+      (Just "float", Just "32") -> Just PcmF32LE
+      (Just "float", Nothing) -> Just PcmF32LE
+      (Just "float", _) -> Nothing
+      (_, bits) | bits `elem` [Nothing, Just "16"] -> Just PcmS16LE
+      _ -> Nothing
+    if rate > 0 && channels > 0 then Just (SampleFormat encoding rate channels) else Nothing
+  _ -> Nothing
+  where
+    number = readMaybe . T.unpack
+
+-- | Read the format and the samples of a WAV file: the @fmt @ chunk is read, every other chunk
+-- before @data@ is skipped, and the samples are the bytes of @data@ (all the remaining bytes when
+-- the data size is @0xFFFFFFFF@, as in a streamed header, or larger than what is there). Only PCM
+-- with 16 bits and float with 32 bits are read; anything else gives a 'Left'.
+stripWavHeader :: ByteString -> Either Text (SampleFormat, ByteString)
+stripWavHeader bytes
+  | BS.take 4 bytes /= "RIFF" = Left "the audio is not a RIFF file"
+  | BS.take 4 (BS.drop 8 bytes) /= "WAVE" = Left "the audio is not a WAVE file"
+  | otherwise = chunks Nothing (BS.drop 12 bytes)
+  where
+    chunks format rest
+      | BS.length rest < 8 = Left "the WAV file has no data chunk"
+      | otherwise =
+          let name = BS.take 4 rest
+              size = le32 (BS.drop 4 rest)
+              body = BS.drop 8 rest
+              available = BS.length body
+              len = if size > available then available else size
+              next = BS.drop (len + len `mod` 2) body
+           in case name of
+                "fmt " -> readFormat (BS.take len body) >>= \found -> chunks (Just found) next
+                "data" -> case format of
+                  Just found -> Right (found, BS.take len body)
+                  Nothing -> Left "the WAV file has no fmt chunk before its data"
+                _ -> chunks format next
+    readFormat body
+      | BS.length body < 16 = Left "the fmt chunk of the WAV file is too short"
+      | otherwise =
+          let tag = le16 body
+              channels = le16 (BS.drop 2 body)
+              rate = le32 (BS.drop 4 body)
+              bits = le16 (BS.drop 14 body)
+           in case (tag, bits) of
+                (1, 16) -> Right (SampleFormat PcmS16LE rate channels)
+                (3, 32) -> Right (SampleFormat PcmF32LE rate channels)
+                _ -> Left "the WAV file is neither PCM with 16 bits nor float with 32 bits"
+
+le16 :: ByteString -> Int
+le16 b = fromIntegral (BS.index b 0) .|. (fromIntegral (BS.index b 1) `shiftL` 8)
+
+le32 :: ByteString -> Int
+le32 b = le16 b .|. (le16 (BS.drop 2 b) `shiftL` 16)
