@@ -1,6 +1,10 @@
 -- | Requests and replies of the llama.cpp decision endpoint @POST \/v1\/systemone@: one small model
 -- answers several typed questions about a state in a single pass.
 --
+-- The facts here are read from the llama.cpp server of build b12129. A LiteLLM proxy passes
+-- decisions that carry no files; it does not pass decisions with @files@, which a llama.cpp server
+-- reached directly accepts.
+--
 -- This module has no IO. The call is 'LLM.Chat.Client.decide'. Questions and options are lists
 -- and are written in the order given, because a model may read options in order.
 module LLM.Chat.Decision

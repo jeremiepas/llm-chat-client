@@ -6,6 +6,11 @@
 -- replaced before they are returned. A connection failure is described by
 -- its kind, never by the text of the exception, which can name the host.
 --
+-- The voice calls ('decide', 'synthesizeSpeech', 'withSpeechStream', 'streamSpeech', 'transcribe')
+-- talk to a llama.cpp server of build b12129 and report every failure as a 'CallFailure'. A LiteLLM
+-- proxy passes decisions without files and transcription with @response_format=json@; it does not
+-- pass @\/tts@, decision files or router management.
+--
 -- An 'Endpoint' is also what the Realtime client (@LLM.Chat.Realtime@) opens
 -- a WebSocket session on: it derives the @ws@ or @wss@ address from the same
 -- base address, sends the same key and extra headers, and gives a failure

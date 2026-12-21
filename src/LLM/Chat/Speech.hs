@@ -1,6 +1,10 @@
 -- | Requests and audio of the llama.cpp speech endpoint @POST \/tts@, and the pure helpers on
 -- samples.
 --
+-- The facts here are read from the llama.cpp server of build b12129. @\/tts@ is llama.cpp's own
+-- route: a LiteLLM proxy does not pass it, so a speech call needs the address of the llama.cpp
+-- server (or router) itself.
+--
 -- This module has no IO. The calls are 'LLM.Chat.Client.synthesizeSpeech',
 -- 'LLM.Chat.Client.withSpeechStream' and 'LLM.Chat.Client.streamSpeech'.
 module LLM.Chat.Speech

@@ -1,6 +1,10 @@
 -- | Requests and replies of the transcription endpoint @POST \/v1\/audio\/transcriptions@, served
 -- by llama.cpp and passed by a LiteLLM proxy when @response_format@ is @json@.
 --
+-- The facts here are read from the llama.cpp server of build b12129, which accepts only
+-- @response_format=json@ (the default here). A LiteLLM proxy passes a transcription made with
+-- @response_format=json@.
+--
 -- This module has no IO. The call is 'LLM.Chat.Client.transcribe'.
 module LLM.Chat.Transcription
   ( TranscriptionRequest (..)

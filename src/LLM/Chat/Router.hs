@@ -6,6 +6,8 @@
 -- not pass them: on either, the calls give 'LLM.Chat.Client.CallRefused' or a failure to read the
 -- answer. The base address of the 'LLM.Chat.Client.Endpoint' may end with @\/v1@; it is dropped.
 --
+-- The facts here are read from the llama.cpp server of build b12129.
+--
 -- The readers are pure; the calls use the same client, key, headers and redaction as the other
 -- calls of this library.
 module LLM.Chat.Router
