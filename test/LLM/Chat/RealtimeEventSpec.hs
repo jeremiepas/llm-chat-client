@@ -139,6 +139,17 @@ spec = describe "LLM.Chat.Realtime.Event" $ do
         Left e -> e `shouldSatisfy` T.isInfixOf "response.output_audio.delta"
         Right ev -> expectationFailure (show ev)
 
+    it "names response.output_audio.delta when only delta is missing" $
+      case decodeServerEvent "{\"type\":\"response.output_audio.delta\",\"event_id\":\"e4\",\"response_id\":\"r1\",\"item_id\":\"i1\",\"output_index\":0,\"content_index\":0}" of
+        Left e -> do
+          e `shouldSatisfy` T.isInfixOf "response.output_audio.delta"
+          e `shouldSatisfy` T.isInfixOf "delta"
+        Right ev -> expectationFailure (show ev)
+
+    it "keeps an unknown event that has no event_id" $
+      decodeServerEvent "{\"type\":\"future.thing\"}"
+        `shouldBe` Right (ServerOther "future.thing" (KM.fromList [("type", String "future.thing")]))
+
     it "refuses a frame that is not a JSON object" $
       decodeServerEvent "[1]" `shouldSatisfy` either (const True) (const False)
 
