@@ -13,6 +13,7 @@ module LLM.Chat.Speech
   , SampleFormat (..)
   , sampleFormatFromContentType
   , stripWavHeader
+  , float32ToPcm16
   ) where
 
 import Data.Aeson.Encoding (Encoding, encodingToLazyByteString)
@@ -21,8 +22,11 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Bits (shiftL, (.|.))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
+import Data.ByteString.Builder (int16LE, toLazyByteString)
+import Data.Int (Int16)
 import Data.Text (Text)
 import Data.Text qualified as T
+import GHC.Float (castWord32ToFloat)
 import Text.Read (readMaybe)
 
 -- | A speech request. A field that is 'Nothing' is not written.
@@ -146,3 +150,17 @@ le16 b = fromIntegral (BS.index b 0) .|. (fromIntegral (BS.index b 1) `shiftL` 8
 
 le32 :: ByteString -> Int
 le32 b = le16 b .|. (le16 (BS.drop 2 b) `shiftL` 16)
+
+-- | Turn float32 little-endian samples into PCM16 little-endian samples: each value is clamped to
+-- [-1, 1], multiplied by 32767 and rounded to the nearest integer; a not-a-number value gives 0.
+-- Trailing bytes that do not make a whole sample are dropped.
+float32ToPcm16 :: ByteString -> ByteString
+float32ToPcm16 bytes =
+  BS.toStrict (toLazyByteString (foldMap (int16LE . toPcm . sampleAt) [0 .. BS.length bytes `div` 4 - 1]))
+  where
+    sampleAt i =
+      castWord32ToFloat . fromIntegral $ le32 (BS.drop (4 * i) bytes)
+    toPcm :: Float -> Int16
+    toPcm x
+      | isNaN x = 0
+      | otherwise = round (max (-1) (min 1 x) * 32767)

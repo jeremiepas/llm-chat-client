@@ -2,7 +2,9 @@ module LLM.Chat.SpeechSpec (spec) where
 
 import Data.ByteString qualified as BS
 import Data.ByteString.Char8 qualified as BC
+import GHC.Float (castFloatToWord32)
 import LLM.Chat.Speech
+import Test.QuickCheck (property)
 import Test.Hspec
 
 spec :: Spec
@@ -37,6 +39,14 @@ spec = do
       sampleFormatFromContentType "audio/pcm;encoding=float;bits=32" `shouldBe` Nothing
       sampleFormatFromContentType "audio/ogg" `shouldBe` Nothing
 
+  describe "float32ToPcm16" $ do
+    it "Float samples become PCM16" $
+      float32ToPcm16
+        (BS.concat (map floatBytes [0, 1, -1, 0.25, 2, 0 / 0]) <> BS.pack [9, 9])
+        `shouldBe` BS.concat (map (word16 . (`mod` 65536)) [0, 32767, -32767, 8192, 32767, 0])
+    it "gives 2 * (n div 4) bytes for n bytes" $
+      property $ \ws -> BS.length (float32ToPcm16 (BS.pack ws)) == 2 * (length ws `div` 4)
+
 word32 :: Int -> BS.ByteString
 word32 n = BS.pack [fromIntegral (n `div` (256 ^ i) `mod` 256) | i <- [0 .. 3 :: Int]]
 
@@ -47,3 +57,6 @@ word16 n = BS.pack [fromIntegral (n `mod` 256), fromIntegral (n `div` 256 `mod` 
 fmtChunk :: Int -> BS.ByteString
 fmtChunk rate =
   BC.pack "fmt " <> word32 16 <> word16 1 <> word16 1 <> word32 rate <> word32 (rate * 2) <> word16 2 <> word16 16
+
+floatBytes :: Float -> BS.ByteString
+floatBytes = word32 . fromIntegral . castFloatToWord32
