@@ -6,6 +6,9 @@ import Data.Text qualified as T
 import LLM.Chat (Rejection (..))
 import LLM.Chat.Client
 import LLM.Chat.Decision
+import LLM.Chat.Speech
+import Data.ByteString qualified as BS
+import Data.ByteString.Char8 qualified as BC
 import LLM.Chat.FakeHttp
 import Test.Hspec
 
@@ -13,6 +16,7 @@ spec :: Spec
 spec = do
   fakeHttp
   decideCalls
+  speechCalls
 
 fakeHttp :: Spec
 fakeHttp = describe "FakeHttp" $ do
@@ -82,3 +86,41 @@ decideCalls = describe "decide" $ do
       case result of
         Left (CallBadAnswer _) -> pure ()
         other -> expectationFailure (show (fmap (const ()) other))
+
+audioReply :: BS.ByteString -> BS.ByteString -> Reply
+audioReply contentType body = Reply 200 [("Content-Type", contentType)] (Whole body)
+
+speechCalls :: Spec
+speechCalls = describe "synthesizeSpeech" $ do
+  let request = (defaultSpeechRequest "audio" "Bonjour") {speechResponseFormat = Just "pcm"}
+  it "A pcm answer takes its rate from the content type" $
+    withFakeHttp (audioReply "audio/pcm;rate=24000;encoding=float;bits=32" (BS.pack [1 .. 8])) $ \endpoint received -> do
+      client <- newClient endpoint
+      result <- synthesizeSpeech client request
+      received >>= \r -> receivedPath r `shouldBe` "/tts"
+      result `shouldBe` Right (SpeechAudio (SampleFormat PcmF32LE 24000 1) (BS.pack [1 .. 8]))
+
+  it "A streamed WAV header is removed and read" $ do
+    let header =
+          BC.pack "RIFF" <> BS.replicate 4 255 <> BC.pack "WAVE" <> BC.pack "fmt " <> BS.pack [16, 0, 0, 0, 1, 0, 1, 0]
+            <> BS.pack [0xC0, 0x5D, 0, 0, 0x80, 0xBB, 0, 0, 2, 0, 16, 0] <> BC.pack "data" <> BS.replicate 4 255
+    BS.length header `shouldBe` 44
+    withFakeHttp (audioReply "audio/wav" (header <> BS.pack [1 .. 6])) $ \endpoint _ -> do
+      client <- newClient endpoint
+      result <- synthesizeSpeech client request
+      result `shouldBe` Right (SpeechAudio (SampleFormat PcmS16LE 24000 1) (BS.pack [1 .. 6]))
+
+  it "Audio that contains the host's bytes is not altered" $ do
+    let samples = BC.pack "ab127.0.0.1cd"
+    withFakeHttp (audioReply "audio/pcm;rate=24000" samples) $ \endpoint _ -> do
+      client <- newClient endpoint
+      result <- synthesizeSpeech client request
+      fmap speechAudioSamples result `shouldBe` Right samples
+
+  it "gives CallBadAnswer for audio/ogg" $
+    withFakeHttp (audioReply "audio/ogg" "OggS") $ \endpoint _ -> do
+      client <- newClient endpoint
+      result <- synthesizeSpeech client request
+      case result of
+        Left (CallBadAnswer _) -> pure ()
+        other -> expectationFailure (show other)

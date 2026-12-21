@@ -14,6 +14,8 @@ module LLM.Chat.Speech
   , sampleFormatFromContentType
   , stripWavHeader
   , float32ToPcm16
+    -- * Audio
+  , SpeechAudio (..)
   ) where
 
 import Data.Aeson.Encoding (Encoding, encodingToLazyByteString)
@@ -164,3 +166,12 @@ float32ToPcm16 bytes =
     toPcm x
       | isNaN x = 0
       | otherwise = round (max (-1) (min 1 x) * 32767)
+
+-- | The audio of a speech answer: its format, read from the answer, and its samples, unchanged.
+data SpeechAudio = SpeechAudio
+  { speechAudioFormat :: SampleFormat
+  -- ^ The format of the samples.
+  , speechAudioSamples :: ByteString
+  -- ^ The samples, without any WAV header.
+  }
+  deriving stock (Eq, Show)

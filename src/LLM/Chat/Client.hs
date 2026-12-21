@@ -35,12 +35,14 @@ module LLM.Chat.Client
   , createEmbeddings
     -- * Voice calls
   , decide
+  , synthesizeSpeech
     -- * Redaction
   , redact
   , endpointSecrets
   ) where
 
 import Data.Aeson (eitherDecode)
+import Data.ByteString (ByteString)
 import Data.ByteString.Lazy qualified as LBS
 import Data.Maybe (fromMaybe)
 import Data.Text (Text)
@@ -48,6 +50,14 @@ import Data.Text qualified as T
 import LLM.Chat (ModelRequest, Reply, errorMessage, parseReply, scrubAddresses)
 import LLM.Chat qualified as Chat
 import LLM.Chat.Decision (DecisionReply, DecisionRequest, decisionRequestBody, parseDecisionReply)
+import LLM.Chat.Speech
+  ( SampleFormat
+  , SpeechAudio (..)
+  , SpeechRequest
+  , sampleFormatFromContentType
+  , speechRequestBody
+  , stripWavHeader
+  )
 import LLM.Chat.Embedding
   ( EmbeddingReply
   , EmbeddingRequest (..)
@@ -136,6 +146,27 @@ decide client request = do
     answer <- result
     value <- either (\reason -> Left (CallBadAnswer ("the response is not valid JSON: " <> T.pack reason))) Right (eitherDecode (answerBody answer))
     either (Left . CallBadAnswer) Right (parseDecisionReply request value)
+
+-- | Ask a llama.cpp server to say a text and read all of the audio. The format of the samples is
+-- read from the @Content-Type@ or from the WAV header, never assumed: a content type or a header
+-- that cannot be read is 'CallBadAnswer'. The audio bytes are returned unchanged.
+synthesizeSpeech :: Client -> SpeechRequest -> IO (Either CallFailure SpeechAudio)
+synthesizeSpeech client request = do
+  result <- callBinary client ttsUrl "POST" (JsonBody (speechRequestBody request))
+  pure $ do
+    answer <- result
+    (format, samples) <-
+      either (Left . CallBadAnswer) Right (speechFormatOf (lookup "content-type" (answerHeaders answer)) (LBS.toStrict (answerBody answer)))
+    pure (SpeechAudio format samples)
+
+-- | The format and the samples of audio bytes, from the content type of the answer.
+speechFormatOf :: Maybe Text -> ByteString -> Either Text (SampleFormat, ByteString)
+speechFormatOf contentType bytes = case contentType of
+  Just value
+    | any (`T.isPrefixOf` T.toLower (T.strip value)) ["audio/wav", "audio/x-wav", "audio/wave"] ->
+        stripWavHeader bytes
+    | Just format <- sampleFormatFromContentType value -> Right (format, bytes)
+  _ -> Left "the speech answer has a content type that is not audio/wav or readable audio/pcm"
 
 readChatAnswer :: HttpAnswer -> Either Text Reply
 readChatAnswer answer
