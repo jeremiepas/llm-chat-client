@@ -5,6 +5,11 @@
 -- the API key and for the parts of the endpoint address and those values are
 -- replaced before they are returned. A connection failure is described by
 -- its kind, never by the text of the exception, which can name the host.
+--
+-- An 'Endpoint' is also what the Realtime client (@LLM.Chat.Realtime@) opens
+-- a WebSocket session on: it derives the @ws@ or @wss@ address from the same
+-- base address, sends the same key and extra headers, and gives a failure
+-- that holds neither the key nor the host.
 module LLM.Chat.Client
   ( -- * Endpoints
     Endpoint (..)
@@ -23,6 +28,7 @@ module LLM.Chat.Client
   , createEmbeddings
     -- * Redaction
   , redact
+  , endpointSecrets
   ) where
 
 import Control.Exception (SomeAsyncException, SomeException, fromException, throwIO, try)
@@ -98,7 +104,8 @@ newClient endpoint = do
   pure MkClient {clientManager = manager, clientEndpoint = endpoint}
 
 -- | Where a chat completion is asked for, from the address of an endpoint.
--- An address that already ends with @\/v1@ is not given it twice.
+-- An address that already ends with @\/v1@ is not given it twice. The
+-- Realtime client follows the same rule for @\/v1\/realtime@.
 chatCompletionsUrl :: Text -> Text
 chatCompletionsUrl address = joinPath "chat/completions" address
 
@@ -212,7 +219,7 @@ postWith pathOf client body =
                     <> customHeaders
                     <> [(hAuthorization, "Bearer " <> encodeUtf8 key) | Just key <- [apiKey]]
               }
-          secrets = keySecrets <> addressParts (endpointBaseUrl endpoint)
+          secrets = endpointSecrets endpoint
       answered <-
         try (try (httpLbs request (clientManager client)))
           :: IO (Either SomeException (Either HttpException (Response LBS.ByteString)))
@@ -247,14 +254,22 @@ postWith pathOf client body =
       [ (CI.mk (encodeUtf8 name), encodeUtf8 value)
       | (name, value) <- endpointHeaders endpoint
       ]
+    lenient = decodeUtf8With lenientDecode
+
+-- | What of an endpoint must not be read in anything shown: its API key (when not empty), the
+-- values of its extra headers named @authorization@, @proxy-authorization@, @x-api-key@ or
+-- @api-key@, and the parts of its address (the address, its authority and its host, those of four
+-- characters or more). The HTTP client and the Realtime client both redact with this list.
+endpointSecrets :: Endpoint -> [Text]
+endpointSecrets endpoint = keySecrets <> addressParts (endpointBaseUrl endpoint)
+  where
     keySecrets =
-      maybe [] pure apiKey
+      [key | Just key <- [endpointApiKey endpoint], not (T.null key)]
         <> [ value
            | (name, value) <- endpointHeaders endpoint
            , T.toLower name `elem` ["authorization", "proxy-authorization", "x-api-key", "api-key"]
            , not (T.null value)
            ]
-    lenient = decodeUtf8With lenientDecode
 
 -- | What of an address must not be read anywhere: the address as written,
 -- without its last slashes, its authority, and its host. Longest first, so
