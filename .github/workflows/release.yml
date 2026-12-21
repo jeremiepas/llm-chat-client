@@ -1,14 +1,15 @@
-# A release has two moments.
+# Pushing the tag v<version> builds the release with devenv, creates the GitHub release with the
+# source tarball, and publishes that tarball and its documentation on the author's Hackage,
+# https://hackage.avionix.space. A published version can never be replaced, so the tag is the
+# deliberate step: it must match the cabal file, have a CHANGELOG section and be on main.
 #
-#   1. Pushing the tag v<version> builds the release with devenv, creates the GitHub release with
-#      the source tarball, and uploads that tarball to Hackage as a *candidate*: visible at
-#      https://hackage.haskell.org/package/<name>-<version>/candidate, not yet published.
-#   2. Running this workflow by hand with the version publishes the tarball of the GitHub release
-#      to Hackage. A version published on Hackage can never be replaced: this is why it is a
-#      separate, deliberate step.
+# Running this workflow by hand with a version publishes the tarball of an existing GitHub release
+# again: the way to finish a tag run whose publication failed.
 #
 # The Hackage token is the secret HACKAGE_TOKEN of the environment `hackage`. Without it the tag
 # still gives a GitHub release, and the Hackage steps say they were skipped.
+#
+# hackage.haskell.org is not touched: publishing there stays a manual `cabal upload` by the author.
 name: Release
 
 on:
@@ -24,8 +25,8 @@ permissions:
   contents: read
 
 jobs:
-  candidate:
-    name: GitHub release and Hackage candidate
+  release:
+    name: GitHub release and publication on hackage.avionix.space
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: hackage
@@ -94,31 +95,31 @@ jobs:
             --title "${{ steps.meta.outputs.name }} ${{ steps.meta.outputs.version }}" \
             --notes-file release-notes.md --verify-tag
 
-      - name: Upload the candidate to Hackage
+      - name: Publish the tarball, then its documentation, on hackage.avionix.space
         env:
           HACKAGE_TOKEN: ${{ secrets.HACKAGE_TOKEN }}
         run: |
           if [ -z "${HACKAGE_TOKEN}" ]; then
-            echo "::warning::no HACKAGE_TOKEN in the environment hackage: the Hackage candidate was skipped"
+            echo "::warning::no HACKAGE_TOKEN in the environment hackage: the publication was skipped"
             exit 0
           fi
           sdist="dist-release/${{ steps.meta.outputs.name }}-${{ steps.meta.outputs.version }}.tar.gz"
           docs="dist-release/${{ steps.meta.outputs.name }}-${{ steps.meta.outputs.version }}-docs.tar.gz"
           config="${RUNNER_TEMP}/cabal-hackage-avionix.config"
           printf 'remote-repo: hackage.avionix.space:https://hackage.avionix.space/\nremote-repo-cache: %s/cabal-hackage-avionix-cache\n' "${RUNNER_TEMP}" > "${config}"
-          devenv shell -- cabal --config-file="${config}" upload --token="${HACKAGE_TOKEN}" "${sdist}"
-          devenv shell -- cabal --config-file="${config}" upload --token="${HACKAGE_TOKEN}" --documentation "${docs}"
+          devenv shell -- cabal --config-file="${config}" upload --publish --token="${HACKAGE_TOKEN}" "${sdist}"
+          devenv shell -- cabal --config-file="${config}" upload --publish --token="${HACKAGE_TOKEN}" --documentation "${docs}"
 
       # The status of the badge hackage.avionix in the README (a shields.io endpoint read from the
-      # branch `badges`): this version is a candidate on hackage.avionix.space.
-      - name: Badge hackage.avionix (candidate)
+      # branch `badges`): this version is published on hackage.avionix.space.
+      - name: Badge hackage.avionix (published)
         env:
           GH_TOKEN: ${{ github.token }}
           HACKAGE_TOKEN: ${{ secrets.HACKAGE_TOKEN }}
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           if [ -z "${HACKAGE_TOKEN}" ]; then exit 0; fi
-          jq -n --arg v "${VERSION}" '{schemaVersion: 1, label: "hackage.avionix", message: ($v + " candidate"), color: "orange"}' > hackage-avionix.json
+          jq -n --arg v "${VERSION}" '{schemaVersion: 1, label: "hackage.avionix", message: $v, color: "blue"}' > hackage-avionix.json
           dir="${RUNNER_TEMP}/badges"
           remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           if git ls-remote --exit-code --heads "${remote}" badges >/dev/null; then
@@ -133,7 +134,7 @@ jobs:
           git -C "${dir}" push -q origin badges
 
   publish:
-    name: Publish on Hackage
+    name: Publish an existing release on hackage.avionix.space
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: hackage
