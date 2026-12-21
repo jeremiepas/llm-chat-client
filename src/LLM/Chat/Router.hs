@@ -1,7 +1,13 @@
 -- | Model management of a llama.cpp router: list its models, load one, unload one.
 --
--- This module has no IO in its readers. The calls are in this module too, over the same
--- 'LLM.Chat.Client.Client' as the other calls.
+-- Only a llama.cpp server started as a router serves these routes (@GET \/models@,
+-- @POST \/models\/load@ and @POST \/models\/unload@, at the root of the server, from the tree that
+-- also serves @\/v1\/systemone@). An OpenAI-compatible server does not, and a LiteLLM proxy does
+-- not pass them: on either, the calls give 'LLM.Chat.Client.CallRefused' or a failure to read the
+-- answer. The base address of the 'LLM.Chat.Client.Endpoint' may end with @\/v1@; it is dropped.
+--
+-- The readers are pure; the calls use the same client, key, headers and redaction as the other
+-- calls of this library.
 module LLM.Chat.Router
   ( ModelStatus (..)
   , RouterModel (..)
