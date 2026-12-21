@@ -6,13 +6,26 @@ module LLM.Chat.Router
   ( ModelStatus (..)
   , RouterModel (..)
   , parseRouterModels
+  , listRouterModels
+  , loadRouterModel
+  , unloadRouterModel
   ) where
 
-import Data.Aeson (Value (..))
+import Data.Aeson (Value (..), eitherDecode, object, (.=))
+import Data.Aeson qualified as A
 import Data.Aeson.KeyMap qualified as KM
 import Data.Scientific (toBoundedInteger)
 import Data.Text (Text)
+import Data.Text qualified as T
 import Data.Vector qualified as V
+import LLM.Chat.Client.Internal
+  ( CallBody (..)
+  , CallFailure (..)
+  , Client
+  , HttpAnswer (..)
+  , callText
+  )
+import LLM.Chat.Client (routerUrl)
 
 -- | The state of a model of the router.
 data ModelStatus
@@ -72,3 +85,32 @@ parseRouterModels = \case
       "sleeping" -> StatusSleeping
       "downloading" -> StatusDownloading
       other -> StatusOther other
+
+-- | List the models of the router (@GET \/models@, at the root of the server).
+listRouterModels :: Client -> IO (Either CallFailure [RouterModel])
+listRouterModels client = do
+  result <- callText client (routerUrl "") "GET" NoBody
+  pure $ do
+    answer <- result
+    value <- either (\reason -> Left (CallBadAnswer ("the response is not valid JSON: " <> T.pack reason))) Right (eitherDecode (answerBody answer))
+    either (Left . CallBadAnswer) Right (parseRouterModels value)
+
+-- | Ask the router to load a model (@POST \/models\/load@). It succeeds only on a success status
+-- with @\"success\": true@.
+loadRouterModel :: Client -> Text -> IO (Either CallFailure ())
+loadRouterModel client = postModel client "load"
+
+-- | Ask the router to unload a model (@POST \/models\/unload@). It succeeds only on a success status
+-- with @\"success\": true@.
+unloadRouterModel :: Client -> Text -> IO (Either CallFailure ())
+unloadRouterModel client = postModel client "unload"
+
+postModel :: Client -> Text -> Text -> IO (Either CallFailure ())
+postModel client action name = do
+  result <- callText client (routerUrl action) "POST" (JsonBody (A.encode (object ["model" .= name])))
+  pure $ do
+    answer <- result
+    case eitherDecode (answerBody answer) of
+      Right (Object top) | KM.lookup "success" top == Just (Bool True) -> Right ()
+      Right _ -> Left (CallBadAnswer "the router did not report success")
+      Left reason -> Left (CallBadAnswer ("the response is not valid JSON: " <> T.pack reason))
