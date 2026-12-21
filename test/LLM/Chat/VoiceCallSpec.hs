@@ -12,6 +12,7 @@ import LLM.Chat (Rejection (..))
 import LLM.Chat.Client
 import LLM.Chat.Decision
 import LLM.Chat.Speech
+import LLM.Chat.Router
 import LLM.Chat.Transcription
 import Network.Socket qualified as N
 import Data.ByteString qualified as BS
@@ -21,6 +22,7 @@ import Test.Hspec
 
 spec :: Spec
 spec = do
+  it "the README voice example compiles" (readmeVoice `seq` (pure () :: IO ()))
   fakeHttp
   decideCalls
   speechCalls
@@ -214,3 +216,32 @@ transcribeCalls = describe "transcribe" $ do
       case result of
         Left (CallRefused 400 _ message) -> message `shouldSatisfy` T.isInfixOf "Only 'json' response_format is supported"
         other -> expectationFailure (show (fmap (const ()) other))
+
+-- The voice example of the README, kept here so that it is compiled (it is not run: it needs a
+-- server). Keep it in sync with the README block.
+readmeVoice :: IO ()
+readmeVoice = do
+  client <- newClient (defaultEndpoint "http://127.0.0.1:8080/v1")
+
+  decided <-
+    decide client $
+      DecisionRequest
+        "d1"
+        (StateText "User said: hello")
+        []
+        [("route", Question "Which action?" (ChoiceOf [("answer_directly", Just "Small talk"), ("stop_task", Nothing)]))]
+  either print (print . decisionAnswers) decided
+
+  streamed <- streamSpeech client (defaultSpeechRequest "audio" "Bonjour") $ \format chunk ->
+    play format (float32ToPcm16 chunk)
+  either print pure streamed
+
+  audio <- BS.readFile "a.wav"
+  heard <- transcribe client (defaultTranscriptionRequest "audio" audio)
+  either print print heard
+
+  models <- listRouterModels client
+  either print (mapM_ print) models
+
+play :: SampleFormat -> BS.ByteString -> IO ()
+play _ _ = pure ()

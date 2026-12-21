@@ -116,7 +116,7 @@ readChunk :: IO ByteString
 readChunk = undefined -- your audio capture
 
 play :: ByteString -> IO ()
-play = undefined -- your audio output
+play _ _ = pure () -- your audio output
 ```
 
 `sendEvent` can be called from several threads at once and never interleaves the frames of two
@@ -162,6 +162,7 @@ module Main (main) where
 
 import qualified Data.ByteString as BS
 import LLM.Chat.Client
+import LLM.Chat.Decision
 import LLM.Chat.Router
 import LLM.Chat.Speech
 import LLM.Chat.Transcription
@@ -169,6 +170,16 @@ import LLM.Chat.Transcription
 main :: IO ()
 main = do
   client <- newClient (defaultEndpoint "http://127.0.0.1:8080/v1")
+
+  -- A decision: one question, a probability for each option.
+  decided <-
+    decide client $
+      DecisionRequest
+        "d1"
+        (StateText "User said: hello")
+        []
+        [("route", Question "Which action?" (ChoiceOf [("answer_directly", Just "Small talk"), ("stop_task", Nothing)]))]
+  either print (print . decisionAnswers) decided
 
   -- Speech, streamed: each chunk holds whole samples, in the format the server announced.
   streamed <- streamSpeech client (defaultSpeechRequest "audio" "Bonjour") $ \format chunk ->
@@ -185,10 +196,10 @@ main = do
   either print (mapM_ print) models
 
 play :: SampleFormat -> BS.ByteString -> IO ()
-play = undefined -- your audio output
+play _ _ = pure () -- your audio output
 ```
 
-A decision is a `DecisionRequest`: a model, a state (`DecisionText`, a JSON value, or none), optional
+A decision is a `DecisionRequest`: a model, a state (`StateText`, `StateJson` or `StateNull`), optional
 files (build a data URL with `dataUrl`) and one `Question` per id, each a `choice`, a `score` or a
 `noul`. `decide` returns a `DecisionReply` with one typed `Answer` per question: the chosen option,
 the probability of every option and the confidence for a `choice`; the expected level, the legend,
