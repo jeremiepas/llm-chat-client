@@ -46,6 +46,8 @@ library
                     LLM.Chat.Client
                     LLM.Chat.Embedding
                     LLM.Chat.Embedding.Cache
+                    LLM.Chat.Realtime
+                    LLM.Chat.Realtime.Event
                     LLM.Chat.Tokens
   build-depends:    base >=4.19 && <5
                   , aeson >=2.2 && <2.4
@@ -71,6 +73,8 @@ test-suite spec
                     LLM.Chat.EmbeddingCacheSpec
                     LLM.Chat.EmbeddingSpec
                     LLM.Chat.RejectionSpec
+                    LLM.Chat.RealtimeEventSpec
+                    LLM.Chat.RealtimeSpec
                     LLM.Chat.ReplySpec
                     LLM.Chat.RequestSpec
                     LLM.Chat.TokensSpec
