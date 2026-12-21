@@ -1,4 +1,11 @@
--- | Typed client and server events of the Realtime protocol, and their JSON.
+-- |
+-- Typed client and server events of the Realtime protocol, and their JSON.
+--
+-- These are the events of the @\/v1\/realtime@ WebSocket endpoint, which OpenAI serves, and a
+-- LiteLLM proxy in front of it. llama.cpp and vLLM do not serve @\/v1\/realtime@. The module is
+-- pure: it has the eleven client events, the session configuration, and the server events, which
+-- decode to a typed event or, for an unknown @type@, to 'ServerOther' holding the whole object.
+-- The sessions that send and receive them are in "LLM.Chat.Realtime".
 module LLM.Chat.Realtime.Event
   ( ClientEvent (..)
   , ConversationItem (..)

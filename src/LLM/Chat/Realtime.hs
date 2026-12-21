@@ -1,5 +1,11 @@
--- | A Realtime session: one WebSocket connection per conversation with an
+-- |
+-- A Realtime session: one WebSocket connection per conversation with an
 -- OpenAI-compatible Realtime endpoint.
+--
+-- Only some servers serve @\/v1\/realtime@: OpenAI, and a LiteLLM proxy in front of it. llama.cpp
+-- and vLLM do not, and a session opened on them fails with a 'RealtimeFailure'. Failures are
+-- values, never exceptions (an asynchronous exception excepted), and none contains the API key or
+-- the host of the endpoint. The events are in "LLM.Chat.Realtime.Event".
 module LLM.Chat.Realtime
   ( -- * Session URL
     realtimeUrl
