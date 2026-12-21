@@ -7,6 +7,8 @@ module LLM.Chat.Client.Internal
   , newClient
   , HttpAnswer (..)
   , EndpointFailure (..)
+  , CallFailure (..)
+  , callPromptTooLarge
   , postWith
   , redact
   , endpointSecrets
@@ -16,10 +18,12 @@ import Control.Exception (SomeAsyncException, SomeException, fromException, thro
 import Data.ByteString.Lazy qualified as LBS
 import Data.CaseInsensitive qualified as CI
 import Data.List qualified as List
+import Data.Char (isDigit)
 import Data.Text (Text)
 import Data.Text qualified as T
 import Data.Text.Encoding (decodeUtf8With, encodeUtf8)
 import Data.Text.Encoding.Error (lenientDecode)
+import LLM.Chat (Rejection)
 import Network.HTTP.Client
   ( HttpException (..)
   , HttpExceptionContent (..)
@@ -96,6 +100,38 @@ data EndpointFailure
     -- The text says which and holds no address.
     EndpointDown Text
   deriving stock (Eq, Show)
+
+-- | Why a voice call failed.
+data CallFailure
+  = -- | The endpoint is not a URL, or nothing answered.
+    CallEndpoint EndpointFailure
+  | -- | The endpoint refused: the status, how 'LLM.Chat.classifyRejection' reads it, and its
+    -- message with addresses and secrets removed.
+    CallRefused Int Rejection Text
+  | -- | The input does not fit the batch: the tokens it needs and the batch size, when the message
+    -- gives them.
+    CallPromptTooLarge (Maybe Int) (Maybe Int)
+  | -- | The endpoint answered with a success that cannot be read.
+    CallBadAnswer Text
+  deriving stock (Eq, Show)
+
+-- | Recognise the llama.cpp message for an input that exceeds the batch size (@too large to
+-- process@, whatever the status) and read its two numbers: the tokens and the batch size. A
+-- message without numbers gives @Just (Nothing, Nothing)@; any other message gives 'Nothing'.
+callPromptTooLarge :: Text -> Maybe (Maybe Int, Maybe Int)
+callPromptTooLarge message
+  | "too large to process" `T.isInfixOf` message = Just (tokens, batch)
+  | otherwise = Nothing
+  where
+    tokens = case T.breakOn " tokens)" message of
+      (before, rest) | not (T.null rest) -> number (T.takeWhileEnd isDigit before)
+      _ -> Nothing
+    batch = case T.breakOn "batch size: " message of
+      (_, rest) | not (T.null rest) -> number (T.takeWhile isDigit (T.drop 12 rest))
+      _ -> Nothing
+    number digits
+      | T.null digits = Nothing
+      | otherwise = Just (read (T.unpack digits))
 
 postWith ::
   (Text -> Text) ->

@@ -29,6 +29,17 @@ spec = do
     it "The transcription address is under /v1" $
       transcriptionsUrl "http://127.0.0.1:8080" `shouldBe` "http://127.0.0.1:8080/v1/audio/transcriptions"
 
+  describe "callPromptTooLarge" $ do
+    it "reads both llama.cpp messages" $ do
+      callPromptTooLarge "input (274 tokens) is too large to process. increase the physical batch size (current batch size: 256)"
+        `shouldBe` Just (Just 274, Just 256)
+      callPromptTooLarge "the question and its options (300 tokens) are too large to process. increase the batch size (current batch size: 256)"
+        `shouldBe` Just (Just 300, Just 256)
+    it "accepts a message without numbers" $
+      callPromptTooLarge "the input is too large to process" `shouldBe` Just (Nothing, Nothing)
+    it "ignores an unrelated message" $
+      callPromptTooLarge "model not found" `shouldBe` Nothing
+
   describe "redact" $
     it "replaces every occurrence of every value" $
       redact ["sk-abc", "gw.example.org"] "key sk-abc at https://gw.example.org/v1, again sk-abc"

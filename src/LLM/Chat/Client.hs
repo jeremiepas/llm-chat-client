@@ -26,6 +26,8 @@ module LLM.Chat.Client
     -- * One request
   , HttpAnswer (..)
   , EndpointFailure (..)
+  , CallFailure (..)
+  , callPromptTooLarge
   , postChat
   , postEmbeddings
     -- * Parsed requests
