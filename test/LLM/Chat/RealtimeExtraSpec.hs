@@ -11,7 +11,14 @@ import Data.ByteString.Lazy qualified as LBS
 import Data.Text qualified as T
 import LLM.Chat.Realtime
 import LLM.Chat.Realtime.Event
+import LLM.Chat.Client (Endpoint (..))
+import LLM.Chat.Client qualified
 import LLM.Chat.RealtimeSpec (withServer)
+import Network.Socket qualified as N
+import Network.Socket.ByteString (recv)
+import Data.ByteString qualified as BS
+import Control.Concurrent (forkIO)
+import GHC.Clock (getMonotonicTime)
 import Network.WebSockets qualified as WS
 import Test.Hspec
 
@@ -34,6 +41,7 @@ spec :: Spec
 spec = do
   responses
   rawFrames
+  handshake
 
 responses :: Spec
 responses = describe "response configuration" $ do
@@ -76,3 +84,28 @@ rawFrames = describe "raw frames" $ do
       second `shouldSatisfy` either (const True) (const False)
       timeout 5000000 (readChan frames) `shouldReturn` Just (Just (Object withType))
       timeout 300000 (readChan frames) `shouldReturn` Nothing
+
+handshake :: Spec
+handshake = describe "openRealtime timeout" $
+  it "A handshake that never completes is abandoned" $ do
+    closed <- newEmptyMVar
+    sock <- N.socket N.AF_INET N.Stream N.defaultProtocol
+    N.bind sock (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1)))
+    N.listen sock 1
+    port <- N.socketPort sock
+    _ <- forkIO $ do
+      (conn, _) <- N.accept sock
+      let drain = recv conn 4096 >>= \bytes -> if BS.null bytes then putMVar closed () else drain
+      drain
+    let endpoint = (LLM.Chat.Client.defaultEndpoint ("http://127.0.0.1:" <> T.pack (show port))) {endpointTimeoutSeconds = 1, endpointApiKey = Just "sk-secret"}
+    start <- getMonotonicTime
+    result <- openRealtime endpoint "m"
+    end <- getMonotonicTime
+    realtimeOf result `shouldSatisfy` \case
+      Left (RealtimeConnectionFailed text) -> "1 seconds" `T.isInfixOf` text && not ("sk-secret" `T.isInfixOf` text) && not ("127.0.0.1" `T.isInfixOf` text)
+      _ -> False
+    (end - start) `shouldSatisfy` (< 3)
+    timeout 3000000 (takeMVar closed) `shouldReturn` Just ()
+    N.close sock
+  where
+    realtimeOf = either Left (const (Right ()))

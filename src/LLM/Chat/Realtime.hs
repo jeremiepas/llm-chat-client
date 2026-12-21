@@ -58,6 +58,7 @@ import Control.Exception
   , try
   , finally
   )
+import System.Timeout (timeout)
 import Data.Aeson (Object, Value (..), encode, toJSON)
 import Data.Aeson.KeyMap qualified as KM
 import Data.ByteString (ByteString)
@@ -109,7 +110,7 @@ data Session = Session
 -- | Open a session on the endpoint for a model. The handshake carries
 -- @Authorization: Bearer \<key\>@ when the endpoint has a key, and every extra header of the
 -- endpoint; it carries no @OpenAI-Beta@ header. A failure is a 'Left', never an exception, except an
--- asynchronous one.
+-- asynchronous one. The handshake is abandoned after 'endpointTimeoutSeconds' seconds.
 openRealtime :: Endpoint -> Text -> IO (Either RealtimeFailure Session)
 openRealtime endpoint model =
   case realtimeUrl (endpointBaseUrl endpoint) model of
@@ -134,10 +135,18 @@ openRealtime endpoint model =
           case r of
             Left e -> () <$ tryPutMVar ready (Left (failureOf secrets e))
             Right () -> pure ()
-        outcome <- takeMVar ready `onException` killThread tid
-        case outcome of
-          Left failure -> pure (Left failure)
-          Right conn -> do
+        waited <- timeout (max 1 (endpointTimeoutSeconds endpoint) * 1000000) (takeMVar ready) `onException` killThread tid
+        case waited of
+          Nothing -> do
+            killThread tid
+            pure
+              ( Left
+                  ( RealtimeConnectionFailed
+                      ("the session did not open within " <> T.pack (show (max 1 (endpointTimeoutSeconds endpoint))) <> " seconds")
+                  )
+              )
+          Just (Left failure) -> pure (Left failure)
+          Just (Right conn) -> do
             lock <- newMVar ()
             closed <- newMVar False
             pure (Right (Session conn lock closed release secrets))
