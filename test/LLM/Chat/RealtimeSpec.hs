@@ -18,7 +18,7 @@ import LLM.Chat.Realtime
   , sendEvent
   , withRealtime
   )
-import LLM.Chat.Realtime.Event (ClientEvent (..), ServerEvent (..))
+import LLM.Chat.Realtime.Event (ClientEvent (..), ServerError (..), ServerEvent (..))
 import Network.Socket qualified as N
 import Network.WebSockets qualified as WS
 import Test.Hspec
@@ -152,6 +152,51 @@ spec = describe "LLM.Chat.Realtime" $ do
           , Right (OutputTextDelta "e2" "r1" "i1" 0 0 "Bon")
           , Right (OutputTextDelta "e3" "r1" "i1" 0 0 "jour")
           ]
+    it "A malformed known event does not end the session" $ do
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            WS.sendTextData conn ("{\"type\":\"response.output_audio.delta\",\"event_id\":\"e1\"}" :: LBS.ByteString)
+            WS.sendTextData conn responseDone
+            void (try @SomeException (forever (WS.receiveDataMessage conn)))
+      (first, second) <- withServer handler $ \endpoint ->
+        fmap (either (error . show) id) . withRealtime endpoint "m" $ \session ->
+          (,) <$> receiveEvent session <*> receiveEvent session
+      case first of
+        Left (RealtimeBadFrame t) -> t `shouldSatisfy` T.isInfixOf "response.output_audio.delta"
+        other -> expectationFailure ("unexpected: " <> show other)
+      case second of
+        Right (ResponseDone "e2" _) -> pure ()
+        other -> expectationFailure ("unexpected: " <> show other)
+    it "A binary frame is a bad frame and the session stays usable" $ do
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            WS.sendBinaryData conn ("\0\1\2" :: LBS.ByteString)
+            WS.sendTextData conn responseDone
+            void (try @SomeException (forever (WS.receiveDataMessage conn)))
+      (first, second) <- withServer handler $ \endpoint ->
+        fmap (either (error . show) id) . withRealtime endpoint "m" $ \session ->
+          (,) <$> receiveEvent session <*> receiveEvent session
+      case first of
+        Left (RealtimeBadFrame _) -> pure ()
+        other -> expectationFailure ("unexpected: " <> show other)
+      case second of
+        Right (ResponseDone "e2" _) -> pure ()
+        other -> expectationFailure ("unexpected: " <> show other)
+    it "A server error event keeps the session open" $ do
+      let handler pc = do
+            conn <- WS.acceptRequest pc
+            WS.sendTextData conn ("{\"type\":\"error\",\"event_id\":\"e1\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_value\",\"message\":\"bad\"}}" :: LBS.ByteString)
+            WS.sendTextData conn ("{\"type\":\"session.updated\",\"event_id\":\"e2\",\"session\":{}}" :: LBS.ByteString)
+            void (try @SomeException (forever (WS.receiveDataMessage conn)))
+      (first, second) <- withServer handler $ \endpoint ->
+        fmap (either (error . show) id) . withRealtime endpoint "m" $ \session ->
+          (,) <$> receiveEvent session <*> receiveEvent session
+      case first of
+        Right (ServerErrorEvent "e1" err) -> errorCode err `shouldBe` Just "invalid_value"
+        other -> expectationFailure ("unexpected: " <> show other)
+      case second of
+        Right (SessionUpdated "e2" _) -> pure ()
+        other -> expectationFailure ("unexpected: " <> show other)
   describe "sendEvent" $ do
     it "Concurrent sends do not interleave" $ do
       frames <- newEmptyMVar
@@ -190,4 +235,5 @@ spec = describe "LLM.Chat.Realtime" $ do
             , "delta" .= (d :: T.Text)
             ]
         )
-    isLeft =either (const True) (const False)
+    responseDone = "{\"type\":\"response.done\",\"event_id\":\"e2\",\"response\":{}}" :: LBS.ByteString
+    isLeft = either (const True) (const False)
