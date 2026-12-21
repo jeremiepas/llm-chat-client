@@ -6,6 +6,8 @@ breaks, `C` when something is added and `D` for a fix.
 
 ## Unreleased
 
+## 0.2.0.0 — 2026-12-21
+
 - Added a decision client: `LLM.Chat.Decision` and `decide`, for the llama.cpp `POST /v1/systemone` endpoint.
 - Added a speech client: `LLM.Chat.Speech`, `synthesizeSpeech`, `withSpeechStream` and `streamSpeech`, for `POST /tts`.
 - Added a transcription client: `LLM.Chat.Transcription` and `transcribe`, for `POST /v1/audio/transcriptions`.
