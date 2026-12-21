@@ -9,6 +9,11 @@ import qualified LLM.Chat.RejectionSpec as RejectionSpec
 import qualified LLM.Chat.ReplySpec as ReplySpec
 import qualified LLM.Chat.RequestSpec as RequestSpec
 import qualified LLM.Chat.TokensSpec as TokensSpec
+import qualified LLM.Chat.DecisionSpec as DecisionSpec
+import qualified LLM.Chat.RouterSpec as RouterSpec
+import qualified LLM.Chat.SpeechSpec as SpeechSpec
+import qualified LLM.Chat.TranscriptionSpec as TranscriptionSpec
+import qualified LLM.Chat.VoiceCallSpec as VoiceCallSpec
 import Test.Hspec (hspec)
 
 main :: IO ()
@@ -22,3 +27,8 @@ main = hspec $ do
   EmbeddingCacheSpec.spec
   RealtimeEventSpec.spec
   RealtimeSpec.spec
+  DecisionSpec.spec
+  RouterSpec.spec
+  SpeechSpec.spec
+  TranscriptionSpec.spec
+  VoiceCallSpec.spec
