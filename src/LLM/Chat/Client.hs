@@ -42,6 +42,7 @@ module LLM.Chat.Client
     -- * Voice calls
   , decide
   , synthesizeSpeech
+  , fetchServerProps
   , transcribe
   , SpeechStream
   , withSpeechStream
@@ -54,6 +55,8 @@ module LLM.Chat.Client
   ) where
 
 import Data.Aeson (eitherDecode)
+import Data.Text.Encoding (decodeUtf8, encodeUtf8)
+import Network.HTTP.Types.URI (urlEncode)
 import Control.Exception (try)
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as BS
@@ -70,7 +73,9 @@ import LLM.Chat.Speech
   ( SampleEncoding (..)
   , SampleFormat (..)
   , SpeechAudio (..)
+  , ServerProps
   , SpeechRequest
+  , parseServerProps
   , sampleFormatFromContentType
   , speechRequestBody
   , stripWavHeader
@@ -193,6 +198,24 @@ synthesizeSpeech client request = do
     (format, samples) <-
       either (Left . CallBadAnswer) Right (speechFormatOf (lookup "content-type" (answerHeaders answer)) (LBS.toStrict (answerBody answer)))
     pure (SpeechAudio format samples)
+
+-- | Ask a llama.cpp server for its properties (@GET \/props@, at the root of the server), among
+-- them the voices its speech model offers. Give the model name when the server is a router:
+-- it is sent as @?model=NAME@, percent-encoded. Only llama.cpp serves this route; the call does
+-- not run a model and does not load one. A failure is a 'CallFailure'; an answer that is not a JSON
+-- object is 'CallBadAnswer'.
+--
+-- > props <- fetchServerProps client (Just "tts-model")
+-- > either (const []) serverVoices props
+fetchServerProps :: Client -> Maybe Text -> IO (Either CallFailure ServerProps)
+fetchServerProps client model = do
+  result <- callText client (\address -> rootUrl address <> "/props" <> query) "GET" NoBody
+  pure $ do
+    answer <- result
+    value <- either (\reason -> Left (CallBadAnswer ("the response is not valid JSON: " <> T.pack reason))) Right (eitherDecode (answerBody answer))
+    either (Left . CallBadAnswer) Right (parseServerProps value)
+  where
+    query = maybe "" (\name -> "?model=" <> decodeUtf8 (urlEncode True (encodeUtf8 name))) model
 
 -- | Send audio as a @multipart\/form-data@ body and read the text heard. A failure is a
 -- 'CallFailure'; a success that cannot be read is 'CallBadAnswer'.
