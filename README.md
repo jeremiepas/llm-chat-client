@@ -43,6 +43,48 @@ main = do
     Right reply -> print (replyModel reply, replyContent reply)
 ```
 
+## Tools, tool choice and response format
+
+Three request settings live in `RequestOptions`; `requestBody` and `chatCompletion` use
+`defaultRequestOptions` (a tool is required, tool calls are not parallel, no response format), and
+`requestBodyWith` and `chatCompletionWith` take your own.
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+import Data.Aeson (object, (.=))
+import LLM.Chat
+import LLM.Chat.Client
+
+-- 1. A schema written with `orderedSchema` keeps the order of its properties in the bytes sent.
+finish :: ToolDef
+finish =
+  ToolDef "finish" "End the turn." . orderedSchema $
+    OrderedObject
+      [ ("type", OrderedValue "object")
+      , ( "properties"
+        , OrderedObject
+            [ ("summary", OrderedValue (object ["type" .= ("string" :: String)]))
+            , ("confidence", OrderedValue (object ["type" .= ("number" :: String)]))
+            ]
+        )
+      ]
+
+-- 2. tool_choice (ToolChoiceAuto, ToolChoiceNone, ToolChoiceRequired, ToolChoiceFunction "name")
+--    and parallel_tool_calls. 3. response_format, as json_object or as a json_schema.
+options :: RequestOptions
+options =
+  defaultRequestOptions
+    { optionsToolChoice = ToolChoiceAuto
+    , optionsParallelToolCalls = True
+    , optionsResponseFormat =
+        Just (ResponseJsonSchema "answer" True (orderedSchema (OrderedValue (object ["type" .= ("object" :: String)]))))
+    }
+
+-- body = requestBodyWith options request; or: chatCompletionWith options client request
+```
+
+Tool choice and parallel calls are written only when the request has tools.
+
 ## Realtime
 
 `LLM.Chat.Realtime` opens one WebSocket session per conversation with the Realtime API of an
