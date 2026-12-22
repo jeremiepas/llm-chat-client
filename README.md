@@ -85,6 +85,48 @@ options =
 
 Tool choice and parallel calls are written only when the request has tools.
 
+## Streaming
+
+`streamChatCompletion` asks for a streamed completion (`"stream": true` with
+`stream_options.include_usage`), calls your function with every `Delta` as it arrives, and returns
+the assembled `Reply` when the stream ends. The first call is the time to the first token; answering
+`StopReading` closes the response and returns what was read, with `streamedStopped` true.
+
+```haskell
+{-# LANGUAGE OverloadedStrings #-}
+import Data.IORef
+import Data.Text qualified as T
+import Data.Time.Clock (diffUTCTime, getCurrentTime)  -- from the time package
+import LLM.Chat
+import LLM.Chat.Client
+import LLM.Chat.Stream
+
+streamed :: Client -> ModelRequest -> IO ()
+streamed client request = do
+  started <- getCurrentTime
+  first <- newIORef True
+  result <- streamChatCompletion defaultRequestOptions client request $ \delta -> do
+    isFirst <- atomicModifyIORef' first (\f -> (False, f))
+    now <- getCurrentTime
+    if isFirst then putStrLn ("first token after " <> show (diffUTCTime now started)) else pure ()
+    case delta of
+      ContentDelta text -> putStr (T.unpack text)
+      _ -> pure ()
+    -- stop a generation that has run for too long
+    pure (if diffUTCTime now started > 30 then StopReading else KeepReading)
+  case result of
+    Left failure -> print failure
+    Right answer -> print (replyUsage (streamedReply answer), streamedStopped answer)
+```
+
+Failures are `CallFailure`: a refused request before any delta is `CallRefused`; an error object in the
+stream, an event that is not JSON, or a body that ends with neither `[DONE]` nor a finish reason is
+`CallBadAnswer` or `CallEndpoint`; a server that ignores `stream` and answers plain JSON is read like
+`chatCompletion`. An exception of your function propagates after the response is closed. A read that
+gets nothing for `endpointTimeoutSeconds` is a failure; to give up on silence sooner, wrap the call in
+`System.Timeout.timeout`. The framing and the folding are pure functions in `LLM.Chat.Stream`
+(`feedSse`, `readFrame`, `streamReply`) if you read a stream yourself.
+
 ## Realtime
 
 `LLM.Chat.Realtime` opens one WebSocket session per conversation with the Realtime API of an

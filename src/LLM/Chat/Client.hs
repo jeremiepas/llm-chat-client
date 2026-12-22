@@ -38,6 +38,7 @@ module LLM.Chat.Client
     -- * Parsed requests
   , chatCompletion
   , chatCompletionWith
+  , streamChatCompletion
   , createEmbeddings
     -- * Voice calls
   , decide
@@ -93,6 +94,23 @@ import LLM.Chat.Embedding
   , parseEmbeddingReply
   )
 import LLM.Chat.Client.Internal
+import LLM.Chat.Stream
+  ( Delta
+  , Frame (..)
+  , StreamControl (..)
+  , StreamFailure (..)
+  , Streamed (..)
+  , applyDelta
+  , applyFrame
+  , assemblyReply
+  , emptyAssembly
+  , emptySse
+  , feedSse
+  , finishAssembly
+  , finishSse
+  , readFrame
+  )
+import System.Timeout (timeout)
 
 -- | Where a chat completion is asked for, from the address of an endpoint.
 -- An address that already ends with @\/v1@ is not given it twice. The
@@ -167,6 +185,121 @@ chatCompletionWith options client request = do
   pure $ case result of
     Left failure -> Left (failureText failure)
     Right answer -> readChatAnswer answer
+
+-- | Ask for a streamed chat completion and hand every delta (content,
+-- reasoning, tool call fragments, the finish reason, the final usage) to the
+-- callback as it arrives; the call returns the assembled 'Reply'. The time to
+-- the first token is the time to the first call of the callback.
+--
+-- The callback answers 'StopReading' to stop: the response is closed and the
+-- call returns what was assembled, with 'streamedStopped' true. An exception
+-- of the callback goes on, after the response is closed. A body is read
+-- while it comes: no read waits more than 'endpointTimeoutSeconds'. To stop a
+-- stream that sends nothing at all sooner, wrap the call in
+-- 'System.Timeout.timeout', which closes the response too.
+--
+-- Failures, all 'CallFailure': a status that is not a success is 'CallRefused'
+-- (or 'CallPromptTooLarge'), as for the other calls, before any delta; an
+-- error object in the stream, an event that is not JSON and a body that ends
+-- with no @[DONE]@ and no finish reason are 'CallBadAnswer'; a connection
+-- that fails or stalls is 'CallEndpoint'. A server that ignores streaming and
+-- answers a plain JSON completion is read as 'chatCompletion' reads it, and
+-- the callback sees no delta. Failure texts hold no key and no address.
+--
+-- @
+-- streamChatCompletion defaultRequestOptions client request $ \\delta -> do
+--   case delta of
+--     ContentDelta text -> putStr (T.unpack text)
+--     _ -> pure ()
+--   pure KeepReading
+-- @
+streamChatCompletion ::
+  Chat.RequestOptions ->
+  Client ->
+  ModelRequest ->
+  (Delta -> IO StreamControl) ->
+  IO (Either CallFailure Streamed)
+streamChatCompletion options client request onDelta =
+  withCallResponse client chatCompletionsUrl "POST" (JsonBody (Chat.streamingRequestBody options request)) $ \case
+    Left failure -> pure (Left failure)
+    Right (_, readBody) -> readStream readBody
+  where
+    endpoint = clientEndpoint client
+    secrets = endpointSecrets endpoint
+    seconds = max 1 (endpointTimeoutSeconds endpoint)
+    down = Left . CallEndpoint . EndpointDown
+    cutOff = down "the endpoint closed the connection in the middle of its answer"
+    shown message = scrubAddresses (redact secrets message)
+    readOnce readBody = do
+      next <- try (timeout (seconds * 1000000) readBody)
+      pure $ case next of
+        Left (_ :: HttpException) -> Left cutOff
+        Right Nothing -> Left (down ("the endpoint sent nothing for " <> T.pack (show seconds) <> " seconds"))
+        Right (Just bytes) -> Right bytes
+    readStream readBody = loop emptySse emptyAssembly BS.empty True
+      where
+        -- The raw bytes are kept until the first event, for an endpoint that answers plain JSON.
+        loop sse assembly raw sawNothing = do
+          got <- readOnce readBody
+          case got of
+            Left failure -> pure failure
+            Right bytes
+              | BS.null bytes -> endOfBody sse assembly raw sawNothing
+              | otherwise -> do
+                  let (events, sse') = feedSse bytes sse
+                      raw' = if sawNothing then raw <> bytes else BS.empty
+                  consume sse' assembly raw' (sawNothing && null events) (map readFrame events)
+        consume sse assembly raw sawNothing = \case
+          [] -> loop sse assembly raw sawNothing
+          frame : more -> do
+            step <- applyFrameWith assembly frame
+            case step of
+              Left stopped -> pure (Right stopped)
+              Right assembly'
+                | frameEnds frame -> pure (finalResult assembly')
+                | otherwise -> consume sse assembly' raw sawNothing more
+        endOfBody sse assembly raw sawNothing = do
+          let frames = map readFrame (finishSse sse)
+          step <- foldFrames assembly frames
+          case step of
+            Left stopped -> pure (Right stopped)
+            Right assembly'
+              | sawNothing && null frames -> pure (plainJson raw)
+              | otherwise -> pure (finalResult assembly')
+        foldFrames assembly [] = pure (Right assembly)
+        foldFrames assembly (frame : more) = do
+          step <- applyFrameWith assembly frame
+          case step of
+            Left stopped -> pure (Left stopped)
+            Right assembly' -> foldFrames assembly' more
+        frameEnds = \case
+          FrameDone -> True
+          FrameError _ -> True
+          FrameInvalid -> True
+          _ -> False
+    -- Deltas of a frame one by one, each given to the callback before it is added.
+    applyFrameWith assembly frame = case frame of
+      FrameDeltas deltas -> goDeltas assembly deltas
+      other -> pure (Right (applyFrame other assembly))
+    goDeltas assembly [] = pure (Right assembly)
+    goDeltas assembly (delta : more) = do
+      control <- onDelta delta
+      let assembly' = applyDelta delta assembly
+      case control of
+        StopReading -> pure (Left (Streamed (assemblyReply assembly') True))
+        KeepReading -> goDeltas assembly' more
+    finalResult assembly = case finishAssembly assembly of
+      Right reply -> Right (Streamed reply False)
+      Left (StreamErrorFrame message) ->
+        Left (CallBadAnswer ("the endpoint reported an error while streaming" <> suffix (shown message)))
+      Left StreamInvalidFrame -> Left (CallBadAnswer "the stream holds an event that is not JSON")
+      Left StreamCutOff -> cutOff
+    suffix message = if T.null message then "" else ": " <> message
+    plainJson raw = case eitherDecode (LBS.fromStrict raw) of
+      Left _ -> Left (CallBadAnswer "the response is neither a stream nor valid JSON")
+      Right value -> case parseReply value of
+        Right reply -> Right (Streamed reply False)
+        Left reason -> Left (CallBadAnswer (shown (reason <> suffix (errorMessage value))))
 
 -- | Send an embedding request and read its vectors and usage from the answer.
 createEmbeddings :: Client -> EmbeddingRequest -> IO (Either Text EmbeddingReply)

@@ -36,6 +36,7 @@ module LLM.Chat
   , ModelRequest (..)
   , requestBody
   , requestBodyWith
+  , streamingRequestBody
   , RequestOptions (..)
   , defaultRequestOptions
   , ToolChoice (..)
@@ -294,10 +295,21 @@ requestBody = requestBodyWith defaultRequestOptions
 --   request
 -- @
 requestBodyWith :: RequestOptions -> ModelRequest -> LBS.ByteString
-requestBodyWith options = encodingToLazyByteString . requestEncoding options
+requestBodyWith options = encodingToLazyByteString . requestEncoding False options
 
-requestEncoding :: RequestOptions -> ModelRequest -> Encoding
-requestEncoding options request =
+-- | The body of a streamed request: 'requestBodyWith' with @\"stream\": true@
+-- and @\"stream_options\": {\"include_usage\": true}@, so that the final chunk
+-- carries the token usage. A sampling field named @stream_options@ is
+-- ignored. 'LLM.Chat.Client.streamChatCompletion' sends this body.
+--
+-- @
+-- streamingRequestBody defaultRequestOptions request
+-- @
+streamingRequestBody :: RequestOptions -> ModelRequest -> LBS.ByteString
+streamingRequestBody options = encodingToLazyByteString . requestEncoding True options
+
+requestEncoding :: Bool -> RequestOptions -> ModelRequest -> Encoding
+requestEncoding streaming options request =
   E.pairs
     ( E.pair "model" (E.text (requestModel request))
         <> E.pair "messages" (E.list messageEncoding (requestMessages request))
@@ -310,10 +322,15 @@ requestEncoding options request =
           [ field
           | field@(name, _) <- Map.toAscList (requestSampling request)
           , name `notElem` reservedFields
+          , not (streaming && name == "stream_options")
           , requestThinking request || name /= "reasoning_effort"
           ]
         <> (if requestThinking request then mempty else E.pair "reasoning_effort" (E.text "none"))
         <> (if requestNoFallback request then E.pair "disable_fallbacks" (E.bool True) else mempty)
+        <> ( if streaming
+              then E.pair "stream" (E.bool True) <> E.pair "stream_options" (E.pairs (E.pair "include_usage" (E.bool True)))
+              else mempty
+           )
     )
   where
     -- A request without tools omits these fields: some servers reject

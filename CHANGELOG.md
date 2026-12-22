@@ -6,6 +6,9 @@ breaks, `C` when something is added and `D` for a fix.
 
 ## Unreleased
 
+- Added `streamChatCompletion`: a streamed chat completion that hands each `Delta` (content, reasoning, tool call fragments, finish reason, usage) to a callback, can be stopped by the callback (`StopReading`), and returns the assembled `Reply` as `Streamed`. It takes the `RequestOptions` of `requestBodyWith`. Non-streaming bodies are unchanged.
+- Added `LLM.Chat.Stream`: the Server-Sent-Events framing (`feedSse`, `finishSse`) and the folding of chunks into a `Reply` (`readFrame`, `applyFrame`, `streamReply`), as pure functions; and `streamingRequestBody` in `LLM.Chat`.
+
 - Added `OrderedJSON` and `orderedSchema`: a tool schema (`toolDefParameters`) or a response schema built with them is written with its keys in the declared order.
 - Added `RequestOptions`, `defaultRequestOptions`, `ToolChoice` and `requestBodyWith`, and `chatCompletionWith` in `LLM.Chat.Client`: `tool_choice` (`auto`, `none`, `required`, one named function) and `parallel_tool_calls` are settings. The defaults (`required`, `false`) are what `requestBody` and `chatCompletion` always wrote.
 - Added `ResponseFormat`: a request can carry `response_format` as `json_object` or as `json_schema` with a name, a `strict` flag and a schema.
