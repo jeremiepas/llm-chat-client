@@ -9,6 +9,7 @@ breaks, `C` when something is added and `D` for a fix.
 - Added `OrderedJSON` and `orderedSchema`: a tool schema (`toolDefParameters`) or a response schema built with them is written with its keys in the declared order.
 - Added `RequestOptions`, `defaultRequestOptions`, `ToolChoice` and `requestBodyWith`, and `chatCompletionWith` in `LLM.Chat.Client`: `tool_choice` (`auto`, `none`, `required`, one named function) and `parallel_tool_calls` are settings. The defaults (`required`, `false`) are what `requestBody` and `chatCompletion` always wrote.
 - Added `ResponseFormat`: a request can carry `response_format` as `json_object` or as `json_schema` with a name, a `strict` flag and a schema.
+- Added `fetchServerProps` and `ServerProps` (with `parseServerProps`), to ask a llama.cpp server which voices its speech model offers (`GET /props`).
 - No existing type changed: code written against 0.2.0.0 compiles unchanged and writes the same bytes.
 
 ## 0.2.0.0 — 2026-12-21

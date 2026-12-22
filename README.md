@@ -254,6 +254,8 @@ A speech reply carries its `SampleFormat` (encoding, rate, channels), read from 
 is known before the first read and whose chunks are delivered as they arrive; `stripWavHeader` and
 `float32ToPcm16` are the pure helpers. `listRouterModels`, `loadRouterModel` and
 `unloadRouterModel` manage the models of a llama.cpp router.
+`fetchServerProps client (Just "model")` reads `GET /props` and gives the `serverVoices` of a speech
+model (empty when it has none); it does not load the model.
 
 ## Build and test
 

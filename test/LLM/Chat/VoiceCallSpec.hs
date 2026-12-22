@@ -4,6 +4,7 @@ import Control.Concurrent (forkIO, threadDelay)
 import Control.Concurrent.MVar (newEmptyMVar, putMVar)
 import Control.Exception (ErrorCall (..), throwIO)
 import Control.Monad (void)
+import Data.Aeson.KeyMap qualified as KM
 import Data.IORef (modifyIORef', newIORef, readIORef)
 import System.Timeout (timeout)
 import Data.String (fromString)
@@ -28,6 +29,7 @@ spec = do
   speechCalls
   speechStreams
   transcribeCalls
+  propsCalls
 
 fakeHttp :: Spec
 fakeHttp = describe "FakeHttp" $ do
@@ -245,3 +247,62 @@ readmeVoice = do
 
 play :: SampleFormat -> BS.ByteString -> IO ()
 play _ _ = pure ()
+
+propsCalls :: Spec
+propsCalls = describe "fetchServerProps" $ do
+  let voicesOf = fmap serverVoices
+      ask model body = withFakeHttp (jsonReply body) $ \endpoint received -> do
+        client <- newClient endpoint {endpointBaseUrl = endpointBaseUrl endpoint <> "/v1"}
+        result <- fetchServerProps client model
+        sent <- received
+        pure (sent, result)
+  it "reads the listed voices, at the root, without a query when no model is given" $ do
+    (sent, result) <- ask Nothing "{\"voices\":[\"female\",\"male\"],\"n_ctx\":4096}"
+    (receivedMethod sent, receivedPath sent) `shouldBe` ("GET", "/props")
+    voicesOf result `shouldBe` Right ["female", "male"]
+  it "gives no voice when the key is missing" $ do
+    (_, result) <- ask Nothing "{\"n_ctx\":4096}"
+    voicesOf result `shouldBe` Right []
+  it "gives no voice for an empty list" $ do
+    (_, result) <- ask Nothing "{\"voices\":[]}"
+    voicesOf result `shouldBe` Right []
+  it "ignores unknown fields but keeps them in the object" $ do
+    (_, result) <- ask Nothing "{\"voices\":[\"a\"],\"extra\":{\"x\":1}}"
+    voicesOf result `shouldBe` Right ["a"]
+    fmap (KM.member "extra" . serverPropsObject) result `shouldBe` Right True
+  it "sends the model name as a query parameter, percent-encoded" $ do
+    (plain, _) <- ask (Just "tts") "{}"
+    receivedPath plain `shouldBe` "/props?model=tts"
+    (odd', _) <- ask (Just "org/a b&c") "{}"
+    receivedPath odd' `shouldBe` "/props?model=org%2Fa%20b%26c"
+  it "an answer that is not an object is a CallBadAnswer" $ do
+    (_, result) <- ask Nothing "[1]"
+    case result of
+      Left (CallBadAnswer _) -> pure ()
+      other -> expectationFailure (show other)
+  it "a non-200 answer is a CallRefused" $
+    withFakeHttp (failing 404 "no props") $ \endpoint _ -> do
+      client <- newClient endpoint
+      result <- fetchServerProps client Nothing
+      case result of
+        Left (CallRefused 404 _ message) -> message `shouldSatisfy` T.isInfixOf "no props"
+        other -> expectationFailure (show other)
+  it "nothing listening is an endpoint failure" $ do
+    sock <- N.socket N.AF_INET N.Stream N.defaultProtocol
+    N.bind sock (N.SockAddrInet 0 (N.tupleToHostAddress (127, 0, 0, 1)))
+    port <- N.socketPort sock
+    N.close sock
+    client <- newClient (defaultEndpoint ("http://127.0.0.1:" <> T.pack (show port)))
+    result <- fetchServerProps client Nothing
+    case result of
+      Left (CallEndpoint (EndpointDown _)) -> pure ()
+      other -> expectationFailure (show other)
+  it "a refused key leaves no secret in the failure" $
+    withFakeHttp (failing 401 "bad key sk-secret at 127.0.0.1") $ \endpoint _ -> do
+      client <- newClient endpoint {endpointApiKey = Just "sk-secret"}
+      result <- fetchServerProps client Nothing
+      case result of
+        Left failure@(CallRefused 401 RejectedCredentials _) -> do
+          show failure `shouldSatisfy` (not . ("sk-secret" `T.isInfixOf`) . T.pack)
+          show failure `shouldSatisfy` (not . ("127.0.0.1" `T.isInfixOf`) . T.pack)
+        other -> expectationFailure (show other)

@@ -6,7 +6,8 @@
 -- server (or router) itself.
 --
 -- This module has no IO. The calls are 'LLM.Chat.Client.synthesizeSpeech',
--- 'LLM.Chat.Client.withSpeechStream' and 'LLM.Chat.Client.streamSpeech'.
+-- 'LLM.Chat.Client.withSpeechStream' and 'LLM.Chat.Client.streamSpeech'; the voices a model offers
+-- are asked with 'LLM.Chat.Client.fetchServerProps'.
 module LLM.Chat.Speech
   ( -- * Requests
     SpeechRequest (..)
@@ -20,7 +21,14 @@ module LLM.Chat.Speech
   , float32ToPcm16
     -- * Audio
   , SpeechAudio (..)
+    -- * Server properties
+  , ServerProps (..)
+  , parseServerProps
   ) where
+
+import Data.Aeson (Object, Value (..))
+import Data.Aeson.KeyMap qualified as KM
+import Data.Vector qualified as V
 
 import Data.Aeson.Encoding (Encoding, encodingToLazyByteString)
 import Data.Aeson.Encoding qualified as E
@@ -179,3 +187,25 @@ data SpeechAudio = SpeechAudio
   -- ^ The samples, without any WAV header.
   }
   deriving stock (Eq, Show)
+
+-- | The properties of a llama.cpp server, read from @GET \/props@.
+data ServerProps = ServerProps
+  { serverVoices :: [Text]
+  -- ^ The voices of the speech model: empty when the model has none predefined, when the list is
+  -- missing (a text model) or when it holds no string.
+  , serverPropsObject :: Object
+  -- ^ The whole answer, for the properties this library does not read.
+  }
+  deriving stock (Eq, Show)
+
+-- | Read the answer of @GET \/props@. A missing, empty or malformed @voices@ gives no voice and an
+-- unknown field is kept in 'serverPropsObject'; only an answer that is not a JSON object is a
+-- 'Left'.
+parseServerProps :: Value -> Either Text ServerProps
+parseServerProps = \case
+  Object top -> Right (ServerProps (voices (KM.lookup "voices" top)) top)
+  _ -> Left "the props answer is not a JSON object"
+  where
+    voices = \case
+      Just (Array items) -> [name | String name <- V.toList items]
+      _ -> []
