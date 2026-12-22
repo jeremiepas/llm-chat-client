@@ -38,6 +38,8 @@ data Chunk
     Chunk ByteString
   | -- | Wait until this variable is filled before the next piece.
     WaitFor (MVar ())
+  | -- | Wait until the client closes the connection, then fill this variable.
+    UntilClosed (MVar ())
 
 -- | The body of an answer.
 data Body
@@ -127,3 +129,10 @@ answer conn reply = do
       Chunk bytes ->
         sendAll conn (BC.pack (showHex (BS.length bytes) "") <> "\r\n" <> bytes <> "\r\n")
       WaitFor gate -> takeMVar gate
+      UntilClosed seen ->
+        let drain = do
+              more <- try @SomeException (recv conn 1)
+              case more of
+                Right bytes | not (BS.null bytes) -> drain
+                _ -> putMVar seen ()
+         in drain

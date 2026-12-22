@@ -50,6 +50,7 @@ library
                     LLM.Chat.Realtime
                     LLM.Chat.Realtime.Event
                     LLM.Chat.Router
+                    LLM.Chat.Stream
                     LLM.Chat.Speech
                     LLM.Chat.Tokens
                     LLM.Chat.Transcription
@@ -90,6 +91,7 @@ test-suite spec
                     LLM.Chat.RealtimeSpec
                     LLM.Chat.ReplySpec
                     LLM.Chat.RequestSpec
+                    LLM.Chat.StreamSpec
                     LLM.Chat.TokensSpec
                     LLM.Chat.TranscriptionSpec
                     LLM.Chat.VoiceCallSpec
