@@ -25,6 +25,8 @@ module LLM.Chat
   , module LLM.Chat.Embedding
     -- * Messages and tools
   , ToolDef (..)
+  , OrderedJSON (..)
+  , orderedSchema
   , ToolCall (..)
   , Message (..)
     -- * Sampling
@@ -33,6 +35,11 @@ module LLM.Chat
     -- * Requests
   , ModelRequest (..)
   , requestBody
+  , requestBodyWith
+  , RequestOptions (..)
+  , defaultRequestOptions
+  , ToolChoice (..)
+  , ResponseFormat (..)
   , estimateRequest
     -- * Replies
   , Reply (..)
@@ -71,9 +78,80 @@ data ToolDef = ToolDef
   , toolDefDescription :: Text
   -- ^ What the tool does, shown to the model.
   , toolDefParameters :: Value
-  -- ^ JSON Schema of the arguments.
+  -- ^ JSON Schema of the arguments. A plain 'Value' is written with its
+  -- keys in alphabetical order; to keep the order of the properties as you
+  -- declare them, build it with 'orderedSchema'.
   }
   deriving stock (Eq, Show)
+
+-- | JSON whose object keys keep the order they are listed in. An aeson
+-- 'Value' cannot do that: its objects are key maps. Use it for the schema of
+-- a tool or of a 'ResponseJsonSchema', through 'orderedSchema'.
+data OrderedJSON
+  = -- | An object, its keys in the order of the list.
+    OrderedObject [(Text, OrderedJSON)]
+  | -- | An array.
+    OrderedArray [OrderedJSON]
+  | -- | Any other JSON, written as aeson writes it (an object inside it is
+    -- in alphabetical order).
+    OrderedValue Value
+  deriving stock (Eq, Show)
+
+-- | A schema that is written with its keys in the order given. The result is
+-- a 'Value' that 'requestBody' and 'requestBodyWith' recognise, so it goes
+-- where a schema 'Value' goes, for example in 'toolDefParameters':
+--
+-- @
+-- ToolDef \"finish\" \"End the turn.\" $ orderedSchema $
+--   OrderedObject
+--     [ (\"type\", OrderedValue \"object\")
+--     , (\"properties\", OrderedObject
+--         [ (\"summary\", OrderedValue (object [\"type\" .= \"string\"]))
+--         , (\"confidence\", OrderedValue (object [\"type\" .= \"number\"]))
+--         ])
+--     ]
+-- @
+--
+-- writes @summary@ before @confidence@. Outside this library the value is
+-- an ordinary object with one reserved key, so do not send it anywhere else.
+orderedSchema :: OrderedJSON -> Value
+orderedSchema = Object . KM.singleton orderedMarker . treeValue
+  where
+    treeValue = \case
+      OrderedObject pairs ->
+        Object (KM.singleton "o" (Array (V.fromList [Array (V.fromList [String k, treeValue v]) | (k, v) <- pairs])))
+      OrderedArray items -> Object (KM.singleton "a" (Array (V.fromList (map treeValue items))))
+      OrderedValue v -> Object (KM.singleton "v" v)
+
+orderedMarker :: K.Key
+orderedMarker = "$llm-chat-client-ordered"
+
+readOrdered :: Value -> Maybe OrderedJSON
+readOrdered = \case
+  Object o | [("o", Array pairs)] <- KM.toList o -> OrderedObject <$> traverse pair (V.toList pairs)
+  Object o | [("a", Array items)] <- KM.toList o -> OrderedArray <$> traverse readOrdered (V.toList items)
+  Object o | [("v", v)] <- KM.toList o -> Just (OrderedValue v)
+  _ -> Nothing
+  where
+    pair = \case
+      Array kv | [String k, v] <- V.toList kv -> (,) k <$> readOrdered v
+      _ -> Nothing
+
+-- A schema as it is written: in its declared order when it was built with
+-- 'orderedSchema' (and it reads back), as aeson writes it otherwise.
+schemaEncoding :: Value -> Encoding
+schemaEncoding value = case value of
+  Object o
+    | [(key, tree)] <- KM.toList o
+    , key == orderedMarker
+    , Just ordered <- readOrdered tree ->
+        orderedEncoding ordered
+  _ -> E.value value
+  where
+    orderedEncoding = \case
+      OrderedObject pairs -> E.pairs (foldMap (\(k, v) -> E.pair (K.fromText k) (orderedEncoding v)) pairs)
+      OrderedArray items -> E.list orderedEncoding items
+      OrderedValue v -> E.value v
 
 -- | A tool call a model made: its identifier, the name of the tool, and the
 -- arguments as the model wrote them (JSON text, not yet read).
@@ -145,17 +223,87 @@ data ModelRequest = ModelRequest
   }
   deriving stock (Eq, Show)
 
--- | The body of the request, as JSON text.
-requestBody :: ModelRequest -> LBS.ByteString
-requestBody = encodingToLazyByteString . requestEncoding
+-- | How the model may pick a tool, the @tool_choice@ of a request.
+data ToolChoice
+  = -- | @\"auto\"@: the model decides whether to call a tool.
+    ToolChoiceAuto
+  | -- | @\"none\"@: the model does not call a tool.
+    ToolChoiceNone
+  | -- | @\"required\"@: the model must call a tool. This is the default.
+    ToolChoiceRequired
+  | -- | The model must call the tool of this name.
+    ToolChoiceFunction Text
+  deriving stock (Eq, Show)
 
-requestEncoding :: ModelRequest -> Encoding
-requestEncoding request =
+-- | The shape of the answer, the @response_format@ of a request.
+data ResponseFormat
+  = -- | @{\"type\": \"json_object\"}@: the answer is some JSON object.
+    ResponseJsonObject
+  | -- | The answer is JSON that follows a schema.
+    ResponseJsonSchema
+      Text
+      -- ^ The name of the schema.
+      Bool
+      -- ^ Whether the server must follow the schema strictly (@strict@).
+      Value
+      -- ^ The schema; build it with 'orderedSchema' to keep its key order.
+  deriving stock (Eq, Show)
+
+-- | What a request says beyond 'ModelRequest'. Start from
+-- 'defaultRequestOptions' and change what you need:
+--
+-- @
+-- defaultRequestOptions {optionsToolChoice = ToolChoiceAuto}
+-- @
+--
+-- Fields may be added in a later version; write the record that way, not
+-- with every field.
+data RequestOptions = RequestOptions
+  { optionsToolChoice :: ToolChoice
+  -- ^ The @tool_choice@, written only when the request has tools.
+  , optionsParallelToolCalls :: Bool
+  -- ^ The @parallel_tool_calls@, written only when the request has tools.
+  , optionsResponseFormat :: Maybe ResponseFormat
+  -- ^ The @response_format@; nothing is written when it is 'Nothing'.
+  }
+  deriving stock (Eq, Show)
+
+-- | The options 'requestBody' uses: a tool is required, tool calls are not
+-- parallel, and the answer has no set format.
+defaultRequestOptions :: RequestOptions
+defaultRequestOptions =
+  RequestOptions
+    { optionsToolChoice = ToolChoiceRequired
+    , optionsParallelToolCalls = False
+    , optionsResponseFormat = Nothing
+    }
+
+-- | The body of the request, as JSON text. Equal to
+-- @'requestBodyWith' 'defaultRequestOptions'@.
+requestBody :: ModelRequest -> LBS.ByteString
+requestBody = requestBodyWith defaultRequestOptions
+
+-- | The body of the request with the given options, as JSON text.
+--
+-- @
+-- requestBodyWith
+--   defaultRequestOptions
+--     { optionsToolChoice = ToolChoiceFunction \"finish\"
+--     , optionsResponseFormat = Just ResponseJsonObject
+--     }
+--   request
+-- @
+requestBodyWith :: RequestOptions -> ModelRequest -> LBS.ByteString
+requestBodyWith options = encodingToLazyByteString . requestEncoding options
+
+requestEncoding :: RequestOptions -> ModelRequest -> Encoding
+requestEncoding options request =
   E.pairs
     ( E.pair "model" (E.text (requestModel request))
         <> E.pair "messages" (E.list messageEncoding (requestMessages request))
         <> E.pair "tools" (E.list toolEncoding (requestTools request))
         <> toolChoiceFields
+        <> foldMap (E.pair "response_format" . responseFormatEncoding) (optionsResponseFormat options)
         <> E.pair "max_tokens" (E.int (requestMaxTokens request))
         <> foldMap
           (\(name, value) -> E.pair (K.fromText name) (E.value value))
@@ -173,8 +321,35 @@ requestEncoding request =
     toolChoiceFields
       | null (requestTools request) = mempty
       | otherwise =
-          E.pair "tool_choice" (E.text "required")
-            <> E.pair "parallel_tool_calls" (E.bool False)
+          E.pair "tool_choice" (toolChoiceEncoding (optionsToolChoice options))
+            <> E.pair "parallel_tool_calls" (E.bool (optionsParallelToolCalls options))
+
+toolChoiceEncoding :: ToolChoice -> Encoding
+toolChoiceEncoding = \case
+  ToolChoiceAuto -> E.text "auto"
+  ToolChoiceNone -> E.text "none"
+  ToolChoiceRequired -> E.text "required"
+  ToolChoiceFunction name ->
+    E.pairs
+      ( E.pair "type" (E.text "function")
+          <> E.pair "function" (E.pairs (E.pair "name" (E.text name)))
+      )
+
+responseFormatEncoding :: ResponseFormat -> Encoding
+responseFormatEncoding = \case
+  ResponseJsonObject -> E.pairs (E.pair "type" (E.text "json_object"))
+  ResponseJsonSchema name strict schema ->
+    E.pairs
+      ( E.pair "type" (E.text "json_schema")
+          <> E.pair
+            "json_schema"
+            ( E.pairs
+                ( E.pair "name" (E.text name)
+                    <> E.pair "strict" (E.bool strict)
+                    <> E.pair "schema" (schemaEncoding schema)
+                )
+            )
+      )
 
 toolEncoding :: ToolDef -> Encoding
 toolEncoding tool =
@@ -185,7 +360,7 @@ toolEncoding tool =
           ( E.pairs
               ( E.pair "name" (E.text (toolDefName tool))
                   <> E.pair "description" (E.text (toolDefDescription tool))
-                  <> E.pair "parameters" (E.value (toolDefParameters tool))
+                  <> E.pair "parameters" (schemaEncoding (toolDefParameters tool))
               )
           )
     )
@@ -241,7 +416,7 @@ estimateRequest ratio request =
     toolText tool =
       toolDefName tool
         <> toolDefDescription tool
-        <> TL.toStrict (TLE.decodeUtf8 (encodingToLazyByteString (E.value (toolDefParameters tool))))
+        <> TL.toStrict (TLE.decodeUtf8 (encodingToLazyByteString (schemaEncoding (toolDefParameters tool))))
 
 -- ---------------------------------------------------------------------------
 -- Replies

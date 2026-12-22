@@ -37,6 +37,7 @@ module LLM.Chat.Client
   , postEmbeddings
     -- * Parsed requests
   , chatCompletion
+  , chatCompletionWith
   , createEmbeddings
     -- * Voice calls
   , decide
@@ -144,8 +145,20 @@ postEmbeddings client body = postWith embeddingsUrl client body
 
 -- | Send a request and read a chat completion from the answer.
 chatCompletion :: Client -> ModelRequest -> IO (Either Text Reply)
-chatCompletion client request = do
-  result <- postChat client (Chat.requestBody request)
+chatCompletion = chatCompletionWith Chat.defaultRequestOptions
+
+-- | 'chatCompletion' with the given 'Chat.RequestOptions' (tool choice,
+-- parallel tool calls, response format).
+--
+-- @
+-- chatCompletionWith
+--   defaultRequestOptions {optionsResponseFormat = Just ResponseJsonObject}
+--   client
+--   request
+-- @
+chatCompletionWith :: Chat.RequestOptions -> Client -> ModelRequest -> IO (Either Text Reply)
+chatCompletionWith options client request = do
+  result <- postChat client (Chat.requestBodyWith options request)
   pure $ case result of
     Left failure -> Left (failureText failure)
     Right answer -> readChatAnswer answer
