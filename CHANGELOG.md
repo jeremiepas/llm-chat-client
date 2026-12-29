@@ -6,6 +6,8 @@ breaks, `C` when something is added and `D` for a fix.
 
 ## Unreleased
 
+## 0.2.1.0 — 2026-12-29
+
 - Added `streamChatCompletion`: a streamed chat completion that hands each `Delta` (content, reasoning, tool call fragments, finish reason, usage) to a callback, can be stopped by the callback (`StopReading`), and returns the assembled `Reply` as `Streamed`. It takes the `RequestOptions` of `requestBodyWith`. Non-streaming bodies are unchanged.
 - Added `LLM.Chat.Stream`: the Server-Sent-Events framing (`feedSse`, `finishSse`) and the folding of chunks into a `Reply` (`readFrame`, `applyFrame`, `streamReply`), as pure functions; and `streamingRequestBody` in `LLM.Chat`.
 
